@@ -17,6 +17,8 @@ test:
 	sh tests/check_manor_automation_paths.sh
 	sh tests/check_farm_task_paths.sh
 	sh tests/check_auto_revive_paths.sh
+	sh tests/check_global_probe_multiuser_serial.sh
+	sh tests/check_watering_bubble_separation.sh
 
 $(TARGET): $(SOURCES)
 	@mkdir -p build

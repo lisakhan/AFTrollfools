@@ -87,29 +87,48 @@ static id stepSimulatorHKStatisticsSumQuantity(id self, SEL _cmd) {
 - (instancetype)initPrivate {
     self = [super init];
     if (self) {
-        NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
-        _enabled = [defaults boolForKey:AFStepSimulatorEnabledKey];
-        _minStep = [defaults objectForKey:AFStepSimulatorMinKey] ? [defaults integerForKey:AFStepSimulatorMinKey] : 8000;
-        _maxStep = [defaults objectForKey:AFStepSimulatorMaxKey] ? [defaults integerForKey:AFStepSimulatorMaxKey] : 10000;
-        _mode = [defaults integerForKey:AFStepSimulatorModeKey];
         _hookedAPIs = NSMutableSet.set;
         _reportedAPIs = NSMutableSet.set;
+        [self reloadSettings];
     }
     return self;
 }
 
+- (void)reloadSettings {
+    @synchronized (self) {
+        AntForestManager *manager = [AntForestManager sharedInstance];
+        _enabled = [manager userBoolForKey:AFStepSimulatorEnabledKey defaultValue:NO];
+        NSInteger savedMin = [manager userIntegerForKey:AFStepSimulatorMinKey defaultValue:8000];
+        NSInteger savedMax = [manager userIntegerForKey:AFStepSimulatorMaxKey defaultValue:10000];
+        _minStep = (savedMin >= 1 && savedMin <= 1000000) ? savedMin : 8000;
+        _maxStep = (savedMax >= _minStep && savedMax <= 1000000) ? savedMax : MAX(_minStep, 10000);
+        _mode = (AFStepSimulatorMode)[manager userIntegerForKey:AFStepSimulatorModeKey defaultValue:0];
+        _recentRandomStep = 0;
+        _recentRandomStepTime = 0;
+        [_reportedAPIs removeAllObjects];
+    }
+}
+
+- (void)switchToUserId:(NSString *)userId {
+    (void)userId;
+    [self reloadSettings];
+}
+
 - (void)updateEnabled:(BOOL)enabled minStep:(NSInteger)minStep maxStep:(NSInteger)maxStep mode:(AFStepSimulatorMode)mode {
-    self.enabled = enabled;
-    self.minStep = minStep;
-    self.maxStep = maxStep;
-    self.mode = mode;
-    self.recentRandomStep = 0;
-    self.recentRandomStepTime = 0;
-    NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
-    [defaults setBool:enabled forKey:AFStepSimulatorEnabledKey];
-    [defaults setInteger:minStep forKey:AFStepSimulatorMinKey];
-    [defaults setInteger:maxStep forKey:AFStepSimulatorMaxKey];
-    [defaults setInteger:mode forKey:AFStepSimulatorModeKey];
+    @synchronized (self) {
+        self.enabled = enabled;
+        self.minStep = minStep;
+        self.maxStep = maxStep;
+        self.mode = mode;
+        self.recentRandomStep = 0;
+        self.recentRandomStepTime = 0;
+        [self.reportedAPIs removeAllObjects];
+    }
+    AntForestManager *manager = [AntForestManager sharedInstance];
+    [manager setUserBool:enabled forKey:AFStepSimulatorEnabledKey];
+    [manager setUserInteger:minStep forKey:AFStepSimulatorMinKey];
+    [manager setUserInteger:maxStep forKey:AFStepSimulatorMaxKey];
+    [manager setUserInteger:mode forKey:AFStepSimulatorModeKey];
     NSLog(@"[AntForestStepSim] %@ mode=%ld range=%ld-%ld", enabled ? @"enabled" : @"disabled", (long)mode, (long)minStep, (long)maxStep);
     [self installAvailableHooks];
 }

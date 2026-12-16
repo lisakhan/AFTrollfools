@@ -37,14 +37,24 @@ NS_ASSUME_NONNULL_BEGIN
 @property(atomic) NSInteger totalCollectedEnergy; //总收集能量
 @property(atomic) NSInteger todayCollectedEnergy;
 
-@property (nonatomic, strong) NSTimer *autoCollectTimer; //后台任务定时器
+@property (nonatomic, strong, nullable) NSTimer *autoCollectTimer; //后台任务定时器
 @property(nonatomic, copy, nullable) NSString *lastCleanedOceanUserId;
-@property (nonatomic, strong) NSTimer *scheduledCollectTimer;
-@property (nonatomic, strong) NSTimer *scheduledWaterTimer;
+@property (nonatomic, strong, nullable) NSTimer *scheduledCollectTimer;
+@property (nonatomic, strong, nullable) NSTimer *scheduledWaterTimer;
 
-@property (assign, nonatomic) BOOL enableAutoCollect; //允许自动收集则自动开启后台模式
+@property (assign, nonatomic) BOOL enableGlobalAutomation; // 全局自动化总开关（默认关闭，控制所有自动任务）
+@property (assign, nonatomic) BOOL enableProbeLogging; // H5 探针抓包独立开关（仅当总开关关闭时允许启用）
+@property (assign, nonatomic) NSTimeInterval taskIntervalSeconds; // 顺序排队任务间的等待间隔（秒，3~60，默认8）
+@property (nonatomic, copy, readonly, nullable) NSString *activeProfileUserId; // 当前生效的账号隔离命名空间 UID
+@property (nonatomic, copy, readonly, nullable) NSString *currentSerialTaskName; // 当前正在执行的顺序任务名
+@property (nonatomic, readonly) BOOL isSerialQueueRunning; // 单轨串行队列运行状态
+@property (nonatomic, readonly) NSUInteger accountEpoch; // 切号/急停代际版本号，用于作废旧延迟任务
+@property (nonatomic, copy, nullable) void (^probeActivationHandler)(void); // 首次启用探针时按需安装额外 Hook
+
+@property (assign, nonatomic) BOOL enableAutoCollect; //允许自动收集则自动开启后台模式（仅窃取好友成熟能量，不含好友浇水球）
 @property (assign, nonatomic) NSInteger collectSpeedMode; // 收取节奏档位：0=安全防风控档（默认），1=均衡提速档，2=极速全速档
-@property (assign, nonatomic) BOOL enableSelfCollect;
+@property (assign, nonatomic) BOOL enableSelfCollect; //优先收取本人森林产生的常规成熟能量（不含好友浇水球）
+@property (assign, nonatomic) BOOL enableCollectWateringBubbles; //单独收取好友浇水赠送的能量球（默认关闭，与自动收取分开）
 @property (assign, nonatomic) BOOL enableAutoRain;
 @property (assign, nonatomic) BOOL enableAutoEarn;
 @property (assign, nonatomic) BOOL enableAutoRevive;
@@ -184,6 +194,7 @@ NS_ASSUME_NONNULL_BEGIN
 -(void)safeFlushBridge:(id)bridge message:(NSString *)msg url:(NSString *)url;
 -(void)queryMyBubbles;
 -(void)collectBubbles:(NSString*)uid bubblesId:(NSString*)bids;
+-(void)collectBubbles:(NSString*)uid bubblesId:(NSString*)bids isWateringGift:(BOOL)isWateringGift;
 -(void)reviveEnergy:(NSString*)uid signId:(NSString*)signId; //貌似查询
 -(void)autoCollectBubbles;
 -(void)autoCollectBubblesWithRush:(BOOL)isRush;
@@ -195,6 +206,46 @@ NS_ASSUME_NONNULL_BEGIN
 -(void)recordProbeLog:(NSString *)log;
 -(void)clearProbeLogs;
 @property (nonatomic, readonly) NSArray<NSString *> *probeRecords;
+
+// 多用户配置与数据隔离（全部持久化至 NSUserDefaults 按 userId 命名空间）
+-(NSString *)userDefaultsKey:(NSString *)baseKey;
+-(NSString *)userDefaultsKey:(NSString *)baseKey forUserId:(nullable NSString *)uid;
+-(nullable id)userObjectForKey:(NSString *)baseKey;
+-(BOOL)userBoolForKey:(NSString *)baseKey defaultValue:(BOOL)defaultValue;
+-(NSInteger)userIntegerForKey:(NSString *)baseKey defaultValue:(NSInteger)defaultValue;
+-(nullable NSString *)userStringForKey:(NSString *)baseKey;
+-(nullable NSArray *)userArrayForKey:(NSString *)baseKey;
+-(nullable NSDictionary *)userDictionaryForKey:(NSString *)baseKey;
+-(void)setUserObject:(nullable id)value forKey:(NSString *)baseKey;
+-(void)setUserBool:(BOOL)value forKey:(NSString *)baseKey;
+-(void)setUserInteger:(NSInteger)value forKey:(NSString *)baseKey;
+-(void)removeUserObjectForKey:(NSString *)baseKey;
+
+-(void)loadProfileForUserId:(nullable NSString *)userId;
+-(void)switchToUserId:(NSString *)newUserId preservingBridge:(nullable id)activeBridge;
+-(NSString *)maskedActiveUserDisplay;
+
+// 全局自动化总开关、H5 探针互斥控制与严格单轨串行任务调度
+-(BOOL)isProbeActive;
+-(BOOL)setGlobalAutomationEnabled:(BOOL)enabled triggerImmediateScan:(BOOL)triggerScan;
+-(BOOL)setProbeLoggingEnabled:(BOOL)enabled;
+-(void)pauseAllAutomations;
+-(void)syncTimersWithGlobalSwitch;
+-(void)enqueueSerialTaskWithId:(NSString *)taskId
+                          name:(NSString *)displayName
+                   isBusyBlock:(nullable BOOL (^)(void))isBusyBlock
+                 minObserveSec:(NSTimeInterval)minObserveSec
+                    timeoutSec:(NSTimeInterval)timeoutSec
+                    startBlock:(void (^)(void))startBlock;
+-(void)enqueueFullAutomationCycleWithRush:(BOOL)isRush reason:(nullable NSString *)reason;
+-(void)enqueueLaunchWateringThenCycle;
+-(void)enqueueScheduledWatering;
+-(void)enqueuePageTaskWithId:(NSString *)taskId
+                        name:(NSString *)displayName
+                 isBusyBlock:(nullable BOOL (^)(void))isBusyBlock
+               minObserveSec:(NSTimeInterval)minObserveSec
+                  timeoutSec:(NSTimeInterval)timeoutSec
+                  startBlock:(void (^)(void))startBlock;
 
 // 任务中心：自动签到与领奖励
 -(void)queryVitalityTaskList;

@@ -343,9 +343,21 @@ static void startSilentRewardContext(id forestController) {
     if (bridge) {
         manager.rewardTaskBridge = bridge;
         [manager recordStage:@"诊断 · 首页后台：后台会话奖励桥接已就绪"];
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-            [manager queryVitalityTaskList];
-        });
+        if (manager.enableGlobalAutomation) {
+            NSUInteger epoch = manager.accountEpoch;
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                if (manager.enableGlobalAutomation && manager.accountEpoch == epoch && !manager.isSerialQueueRunning) {
+                    [manager enqueuePageTaskWithId:@"silent_reward_init"
+                                              name:@"领奖励与活力值任务"
+                                       isBusyBlock:nil
+                                     minObserveSec:2.5
+                                        timeoutSec:60.0
+                                        startBlock:^{
+                                            [manager queryVitalityTaskList];
+                                        }];
+                }
+            });
+        }
     }
 }
 
@@ -361,15 +373,20 @@ static void finishForestHomeStart(id controller, id bridge) {
         [manager recordStage:@"收取 · 森林首页 H5 Bridge 已就绪"];
     }
     startSilentRewardContext(controller);
+    if (!manager.enableGlobalAutomation) {
+        [manager recordStage:@"总控 · 森林首页桥接已就绪（自动化总开关关闭，待手动开启）"];
+        return;
+    }
     if (manager.enableWaterOnLaunch) [manager startLaunchWateringThenCollect];
     else if (manager.enableAutoCollect) {
-        if (manager.isScanRunning) {
-            [manager recordStage:@"诊断 · 首页桥接就绪：前一轮扫描执行中，跳过重复启动"];
+        if (manager.isScanRunning || manager.isSerialQueueRunning) {
+            [manager recordStage:@"诊断 · 首页桥接就绪：串行队列执行中，跳过重复启动"];
             return;
         }
-        [manager recordStage:@"诊断 · 首页桥接就绪，平滑延迟启动好友扫描"];
+        [manager recordStage:@"诊断 · 首页桥接就绪，平滑延迟启动单轨顺序扫描"];
+        NSUInteger epoch = manager.accountEpoch;
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3500 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
-            if (manager.enableAutoCollect && !manager.isScanRunning && manager.jsBridge) {
+            if (manager.enableGlobalAutomation && manager.accountEpoch == epoch && manager.enableAutoCollect && !manager.isSerialQueueRunning && manager.jsBridge) {
                 [manager autoCollectBubbles];
             }
         });
@@ -699,11 +716,10 @@ static void installEnergyRainCollector(id controller) {
 #if ENABLE_RAIN_CANVAS_PROBE
         [[AntForestManager sharedInstance] recordStage:[NSString stringWithFormat:@"🌧 能量雨脚本状态：%@", result ?: (error.localizedDescription ?: @"nil")]];
 #endif
-#if ENABLE_PROBE_LOGS
-        NSString *probeMsg = [NSString stringWithFormat:@"[RAIN-JS] webView=%@ result=%@ err=%@", NSStringFromClass([webView class]), result ?: @"nil", error ? error.localizedDescription : @"none"];
-        [[AntForestManager sharedInstance] recordProbeLog:probeMsg];
-        [[AntForestManager sharedInstance] recordStage:[NSString stringWithFormat:@"🌧 探针·能量雨JS注入：%@", result ?: (error.localizedDescription ?: @"nil")]];
-#endif
+        if ([[AntForestManager sharedInstance] isProbeActive]) {
+            NSString *probeMsg = [NSString stringWithFormat:@"[RAIN-JS] webView=%@ result=%@ err=%@", NSStringFromClass([webView class]), result ?: @"nil", error ? error.localizedDescription : @"none"];
+            [[AntForestManager sharedInstance] recordProbeLog:probeMsg];
+        }
         if ([result isEqual:@"canvas unavailable"]) {
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
                 installEnergyRainCollector(controller);
@@ -782,12 +798,12 @@ static void installEnergyRainCollector(id controller) {
         }
     }
 #endif
-#if ENABLE_PROBE_LOGS
-    NSString *domProbe = @"(()=>{try{return JSON.stringify({href:location.href,ready:document.readyState,title:document.title,canvases:document.querySelectorAll('canvas').length,webgl:!!window.WebGLRenderingContext,webgl2:!!window.WebGL2RenderingContext,bodyText:(document.body&&document.body.innerText||'').slice(0,120)})}catch(e){return 'probe_err:'+e}})()";
-    runJavaScript(webView, evaluate, domProbe, ^(id result, NSError *error) {
-        [[AntForestManager sharedInstance] recordProbeLog:[NSString stringWithFormat:@"[RAIN-DOM] %@ err=%@", result ?: @"nil", error ? error.localizedDescription : @"none"]];
-    });
-#endif
+    if ([[AntForestManager sharedInstance] isProbeActive]) {
+        NSString *domProbe = @"(()=>{try{return JSON.stringify({href:location.href,ready:document.readyState,title:document.title,canvases:document.querySelectorAll('canvas').length,webgl:!!window.WebGLRenderingContext,webgl2:!!window.WebGL2RenderingContext,bodyText:(document.body&&document.body.innerText||'').slice(0,120)})}catch(e){return 'probe_err:'+e}})()";
+        runJavaScript(webView, evaluate, domProbe, ^(id result, NSError *error) {
+            [[AntForestManager sharedInstance] recordProbeLog:[NSString stringWithFormat:@"[RAIN-DOM] %@ err=%@", result ?: @"nil", error ? error.localizedDescription : @"none"]];
+        });
+    }
 }
 
 @interface UITouch (PrivateSynthesis)
@@ -1091,10 +1107,20 @@ static void installEarnEnergyCollector(id controller) {
 
 @interface AntForestLogPanel : UIViewController <UITableViewDataSource>
 @property (nonatomic, strong) UITableView *tableView;
+@property (nonatomic, strong) UILabel *accountLabel;
 @property (nonatomic, strong) UILabel *todayLabel;
 @property (nonatomic, strong) UILabel *totalLabel;
 @property (nonatomic, strong) UILabel *statusLabel;
 @property (nonatomic, strong) UIButton *intervalButton;
+@property (nonatomic, strong) UISwitch *globalSwitch;
+@property (nonatomic, strong) UILabel *globalDetailLabel;
+@property (nonatomic, strong) UIButton *taskIntervalButton;
+@property (nonatomic, strong) UISwitch *probeSwitch;
+@property (nonatomic, strong) UILabel *probeDetailLabel;
+@property (nonatomic, strong) UISwitch *autoSwitch;
+@property (nonatomic, strong) UISwitch *selfSwitch;
+@property (nonatomic, strong) UISwitch *rainSwitch;
+@property (nonatomic, strong) UISwitch *loopSwitch;
 @end
 
 @interface AntForestSchedulePanel : UIViewController <UITableViewDataSource, UITableViewDelegate>
@@ -1102,10 +1128,14 @@ static void installEarnEnergyCollector(id controller) {
 @property (nonatomic, strong) UIDatePicker *picker;
 @property (nonatomic, strong) UIButton *saveButton;
 @property (nonatomic, strong) UILabel *emptyLabel;
+@property (nonatomic, strong) UISwitch *enabledSwitch;
 @property (nonatomic) NSInteger editingIndex;
 @end
 
 @interface AntForestIntervalPanel : UIViewController
+@end
+
+@interface AntForestTaskIntervalPanel : UIViewController
 @end
 
 @interface AntForestStepSimulatorPanel : UIViewController
@@ -1124,7 +1154,21 @@ static void installEarnEnergyCollector(id controller) {
 @property (nonatomic, strong) UIButton *rainGrantButton;
 @property (nonatomic, strong) UIButton *manorHireButton;
 @property (nonatomic, strong) UILabel *speedModeDetailLabel;
+@property (nonatomic, strong) UISegmentedControl *speedControl;
 @property (nonatomic, strong) UIButton *riskCooldownButton;
+@property (nonatomic, strong) UISwitch *collectWateringSwitch;
+@property (nonatomic, strong) UISwitch *reviveSwitch;
+@property (nonatomic, strong) UISwitch *earnSwitch;
+@property (nonatomic, strong) UISwitch *oceanSwitch;
+@property (nonatomic, strong) UISwitch *oceanTasksSwitch;
+@property (nonatomic, strong) UISwitch *rewardSwitch;
+@property (nonatomic, strong) UISwitch *aiFishSwitch;
+@property (nonatomic, strong) UISwitch *dodoTasksSwitch;
+@property (nonatomic, strong) UISwitch *farmTasksSwitch;
+@property (nonatomic, strong) UISwitch *goldenBeanSwitch;
+@property (nonatomic, strong) UISwitch *manorTasksSwitch;
+@property (nonatomic, strong) UISwitch *patrolNewSwitch;
+@property (nonatomic, strong) UISwitch *ecoLifeSwitch;
 @end
 
 @interface AntForestRainGrantPanel : UIViewController <UITableViewDataSource, UITableViewDelegate, UISearchResultsUpdating>
@@ -1136,6 +1180,7 @@ static void installEarnEnergyCollector(id controller) {
 
 @interface AntForestManorHirePanel : UIViewController <UITableViewDataSource, UITableViewDelegate, UISearchResultsUpdating>
 @property (nonatomic, strong) UITableView *tableView;
+@property (nonatomic, strong) UISwitch *hireSwitch;
 @property (nonatomic, strong) NSArray<NSString *> *friendIds;
 @property (nonatomic, strong) NSArray<NSString *> *filteredFriendIds;
 @property (nonatomic, strong) UISearchController *searchController;
@@ -1146,6 +1191,10 @@ static void installEarnEnergyCollector(id controller) {
 @property (nonatomic, strong) NSArray<NSString *> *friendIds;
 @property (nonatomic, strong) NSArray<NSString *> *filteredFriendIds;
 @property (nonatomic, strong) UISearchController *searchController;
+@property (nonatomic, strong) UISwitch *launchSwitch;
+@property (nonatomic, strong) UISwitch *autoSwitch;
+@property (nonatomic, strong) UISwitch *remindSwitch;
+@property (nonatomic, strong) UISegmentedControl *amountControl;
 @end
 
 @interface AntForestWaterSchedulePanel : UIViewController <UITableViewDataSource, UITableViewDelegate>
@@ -1165,14 +1214,63 @@ static void installEarnEnergyCollector(id controller) {
     backButton.translatesAutoresizingMaskIntoConstraints = NO;
     [backButton addAction:[UIAction actionWithHandler:^(__unused UIAction *action) { [self dismissViewControllerAnimated:YES completion:nil]; }] forControlEvents:UIControlEventTouchUpInside];
     UILabel *title = [[UILabel alloc] init]; title.text = @"后台循环间隔"; title.font = [UIFont boldSystemFontOfSize:20]; title.translatesAutoresizingMaskIntoConstraints = NO;
-    UILabel *hint = [[UILabel alloc] init]; hint.text = @"每隔设定时长自动巡检收能量、照看蚂蚁庄园并执行日常任务（需保持在森林页或配合真后台保活）"; hint.font = [UIFont systemFontOfSize:13]; hint.textColor = UIColor.secondaryLabelColor; hint.numberOfLines = 0; hint.textAlignment = NSTextAlignmentCenter; hint.translatesAutoresizingMaskIntoConstraints = NO;
-    UISlider *slider = [[UISlider alloc] init]; slider.minimumValue = 1; slider.maximumValue = 60; slider.value = [NSUserDefaults.standardUserDefaults integerForKey:@"backgroundIntervalMinutes"] ?: 5; slider.translatesAutoresizingMaskIntoConstraints = NO;
+    UILabel *hint = [[UILabel alloc] init]; hint.text = @"每隔设定时长自动巡检收能量、照看蚂蚁庄园并执行日常任务（需开启自动化总开关并保持森林页或真后台保活）"; hint.font = [UIFont systemFontOfSize:13]; hint.textColor = UIColor.secondaryLabelColor; hint.numberOfLines = 0; hint.textAlignment = NSTextAlignmentCenter; hint.translatesAutoresizingMaskIntoConstraints = NO;
+    UISlider *slider = [[UISlider alloc] init]; slider.minimumValue = 1; slider.maximumValue = 60; slider.value = [AntForestManager.sharedInstance userIntegerForKey:@"backgroundIntervalMinutes" defaultValue:5]; slider.translatesAutoresizingMaskIntoConstraints = NO;
     UILabel *value = [[UILabel alloc] init]; value.font = [UIFont systemFontOfSize:18 weight:UIFontWeightSemibold]; value.textColor = [UIColor colorWithRed:0.07 green:0.31 blue:0.18 alpha:1.0]; value.translatesAutoresizingMaskIntoConstraints = NO;
     void (^update)(void) = ^{ value.text = [NSString stringWithFormat:@"%d 分钟", (int)lroundf(slider.value)]; };
     update();
     [slider addAction:[UIAction actionWithHandler:^(__unused UIAction *action) { slider.value = roundf(slider.value); update(); }] forControlEvents:UIControlEventValueChanged];
     UIButton *save = [UIButton buttonWithType:UIButtonTypeSystem]; [save setTitle:@"保存" forState:UIControlStateNormal]; save.titleLabel.font = [UIFont systemFontOfSize:17 weight:UIFontWeightSemibold]; save.translatesAutoresizingMaskIntoConstraints = NO;
-    [save addAction:[UIAction actionWithHandler:^(__unused UIAction *action) { NSInteger minutes = lroundf(slider.value); AntForestManager *manager = AntForestManager.sharedInstance; manager.collectInterval = minutes * 60; [NSUserDefaults.standardUserDefaults setInteger:minutes forKey:@"backgroundIntervalMinutes"]; if (manager.enableAutoCollect && manager.enableBackgroundLoop) [manager startAutoCollectTimerWithInterval:manager.collectInterval]; [self dismissViewControllerAnimated:YES completion:nil]; }] forControlEvents:UIControlEventTouchUpInside];
+    [save addAction:[UIAction actionWithHandler:^(__unused UIAction *action) {
+        NSInteger minutes = MAX(1, lroundf(slider.value));
+        AntForestManager *manager = AntForestManager.sharedInstance;
+        manager.collectInterval = minutes * 60;
+        [manager setUserInteger:minutes forKey:@"backgroundIntervalMinutes"];
+        if (manager.enableGlobalAutomation && manager.enableAutoCollect && manager.enableBackgroundLoop) {
+            [manager startAutoCollectTimerWithInterval:manager.collectInterval];
+        }
+        [[NSNotificationCenter defaultCenter] postNotificationName:@"AntForestGlobalStateChanged" object:manager];
+        [self dismissViewControllerAnimated:YES completion:nil];
+    }] forControlEvents:UIControlEventTouchUpInside];
+    [self.view addSubview:backButton]; [self.view addSubview:title]; [self.view addSubview:hint]; [self.view addSubview:slider]; [self.view addSubview:value]; [self.view addSubview:save];
+    [NSLayoutConstraint activateConstraints:@[
+        [title.topAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.topAnchor constant:20], [title.centerXAnchor constraintEqualToAnchor:self.view.centerXAnchor],
+        [backButton.centerYAnchor constraintEqualToAnchor:title.centerYAnchor], [backButton.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor constant:20],
+        [hint.topAnchor constraintEqualToAnchor:title.bottomAnchor constant:12], [hint.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor constant:24], [hint.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor constant:-24],
+        [value.topAnchor constraintEqualToAnchor:hint.bottomAnchor constant:18], [value.centerXAnchor constraintEqualToAnchor:self.view.centerXAnchor],
+        [slider.topAnchor constraintEqualToAnchor:value.bottomAnchor constant:20], [slider.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor constant:28], [slider.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor constant:-28],
+        [save.topAnchor constraintEqualToAnchor:slider.bottomAnchor constant:24], [save.centerXAnchor constraintEqualToAnchor:self.view.centerXAnchor],
+    ]];
+}
+@end
+
+@implementation AntForestTaskIntervalPanel
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.view.backgroundColor = UIColor.systemBackgroundColor;
+    UIButton *backButton = [UIButton buttonWithType:UIButtonTypeSystem];
+    [backButton setTitle:@"返回" forState:UIControlStateNormal];
+    backButton.titleLabel.font = [UIFont systemFontOfSize:16 weight:UIFontWeightRegular];
+    backButton.translatesAutoresizingMaskIntoConstraints = NO;
+    [backButton addAction:[UIAction actionWithHandler:^(__unused UIAction *action) { [self dismissViewControllerAnimated:YES completion:nil]; }] forControlEvents:UIControlEventTouchUpInside];
+    UILabel *title = [[UILabel alloc] init]; title.text = @"任务排队等待间隔"; title.font = [UIFont boldSystemFontOfSize:20]; title.translatesAutoresizingMaskIntoConstraints = NO;
+    UILabel *hint = [[UILabel alloc] init]; hint.text = @"所有自动化任务均严格单轨顺序执行（无并行）。设置相邻两个任务之间的冷却等待时长（3~60 秒，默认 8 秒）。"; hint.font = [UIFont systemFontOfSize:13]; hint.textColor = UIColor.secondaryLabelColor; hint.numberOfLines = 0; hint.textAlignment = NSTextAlignmentCenter; hint.translatesAutoresizingMaskIntoConstraints = NO;
+    NSInteger currentSec = MAX(3, MIN(60, (NSInteger)lround(AntForestManager.sharedInstance.taskIntervalSeconds ?: 8)));
+    UISlider *slider = [[UISlider alloc] init]; slider.minimumValue = 3; slider.maximumValue = 60; slider.value = (float)currentSec; slider.translatesAutoresizingMaskIntoConstraints = NO;
+    UILabel *value = [[UILabel alloc] init]; value.font = [UIFont systemFontOfSize:18 weight:UIFontWeightSemibold]; value.textColor = [UIColor colorWithRed:0.07 green:0.31 blue:0.18 alpha:1.0]; value.translatesAutoresizingMaskIntoConstraints = NO;
+    void (^update)(void) = ^{ value.text = [NSString stringWithFormat:@"%d 秒 / 任务", (int)lroundf(slider.value)]; };
+    update();
+    [slider addAction:[UIAction actionWithHandler:^(__unused UIAction *action) { slider.value = roundf(slider.value); update(); }] forControlEvents:UIControlEventValueChanged];
+    UIButton *save = [UIButton buttonWithType:UIButtonTypeSystem]; [save setTitle:@"保存" forState:UIControlStateNormal]; save.titleLabel.font = [UIFont systemFontOfSize:17 weight:UIFontWeightSemibold]; save.translatesAutoresizingMaskIntoConstraints = NO;
+    [save addAction:[UIAction actionWithHandler:^(__unused UIAction *action) {
+        NSInteger sec = MAX(3, MIN(60, lroundf(slider.value)));
+        AntForestManager *manager = AntForestManager.sharedInstance;
+        manager.taskIntervalSeconds = (NSTimeInterval)sec;
+        [manager setUserInteger:sec forKey:@"taskIntervalSeconds"];
+        [manager recordStage:[NSString stringWithFormat:@"总控 · 任务排队等待间隔已设置为 %ld 秒", (long)sec]];
+        [[NSNotificationCenter defaultCenter] postNotificationName:@"AntForestGlobalStateChanged" object:manager];
+        [self dismissViewControllerAnimated:YES completion:nil];
+    }] forControlEvents:UIControlEventTouchUpInside];
     [self.view addSubview:backButton]; [self.view addSubview:title]; [self.view addSubview:hint]; [self.view addSubview:slider]; [self.view addSubview:value]; [self.view addSubview:save];
     [NSLayoutConstraint activateConstraints:@[
         [title.topAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.topAnchor constant:20], [title.centerXAnchor constraintEqualToAnchor:self.view.centerXAnchor],
@@ -1197,6 +1295,7 @@ static void installEarnEnergyCollector(id controller) {
     UILabel *enabledTitle = [[UILabel alloc] init]; enabledTitle.text = @"启用每日定时收取"; enabledTitle.font = [UIFont systemFontOfSize:16 weight:UIFontWeightSemibold]; enabledTitle.translatesAutoresizingMaskIntoConstraints = NO;
     UILabel *enabledDetail = [[UILabel alloc] init]; enabledDetail.text = @"仅收取好友与自己的成熟能量"; enabledDetail.font = [UIFont systemFontOfSize:12]; enabledDetail.textColor = UIColor.secondaryLabelColor; enabledDetail.translatesAutoresizingMaskIntoConstraints = NO;
     UISwitch *enabled = [[UISwitch alloc] init]; enabled.on = [AntForestManager sharedInstance].enableScheduledCollect; [enabled addTarget:self action:@selector(toggle:) forControlEvents:UIControlEventValueChanged]; enabled.translatesAutoresizingMaskIntoConstraints = NO;
+    self.enabledSwitch = enabled;
     [enabledCard addSubview:enabledTitle]; [enabledCard addSubview:enabledDetail]; [enabledCard addSubview:enabled];
 
     self.picker = [[UIDatePicker alloc] init];
@@ -1239,6 +1338,14 @@ static void installEarnEnergyCollector(id controller) {
         [self.tableView.bottomAnchor constraintEqualToAnchor:self.view.bottomAnchor],
         [self.emptyLabel.topAnchor constraintEqualToAnchor:sectionTitle.bottomAnchor constant:38], [self.emptyLabel.centerXAnchor constraintEqualToAnchor:self.view.centerXAnchor],
     ]];
+    [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(onAccountSwitched) name:@"AntForestAccountSwitched" object:nil];
+    [self updateEmptyState];
+}
+
+- (void)dealloc { [[NSNotificationCenter defaultCenter] removeObserver:self]; }
+- (void)onAccountSwitched {
+    self.enabledSwitch.on = [AntForestManager sharedInstance].enableScheduledCollect;
+    [self.tableView reloadData];
     [self updateEmptyState];
 }
 
@@ -1250,18 +1357,20 @@ static void installEarnEnergyCollector(id controller) {
 - (void)toggle:(UISwitch *)sender {
     AntForestManager *manager = AntForestManager.sharedInstance;
     manager.enableScheduledCollect = sender.on;
-    [NSUserDefaults.standardUserDefaults setBool:sender.on forKey:@"enableScheduledCollect"];
-    if (sender.on) [manager startScheduledCollectTimer]; else { [manager.scheduledCollectTimer invalidate]; manager.scheduledCollectTimer = nil; }
+    [manager setUserBool:sender.on forKey:@"enableScheduledCollect"];
+    if (sender.on && manager.enableGlobalAutomation && manager.enableAutoCollect) [manager startScheduledCollectTimer];
+    else { [manager.scheduledCollectTimer invalidate]; manager.scheduledCollectTimer = nil; }
 }
 - (void)addTime {
     NSDateFormatter *formatter = [[NSDateFormatter alloc] init]; formatter.dateFormat = @"HH:mm";
     NSString *time = [formatter stringFromDate:self.picker.date];
-    NSMutableArray *times = [[AntForestManager sharedInstance].scheduledTimes mutableCopy] ?: NSMutableArray.array;
+    AntForestManager *manager = [AntForestManager sharedInstance];
+    NSMutableArray *times = [manager.scheduledTimes mutableCopy] ?: NSMutableArray.array;
     if (self.editingIndex != NSNotFound) [times removeObjectAtIndex:self.editingIndex];
     if (![times containsObject:time]) [times addObject:time];
     [times sortUsingSelector:@selector(compare:)];
-    [AntForestManager sharedInstance].scheduledTimes = times;
-    [NSUserDefaults.standardUserDefaults setObject:times forKey:@"scheduledCollectTimes"];
+    manager.scheduledTimes = times;
+    [manager setUserObject:times forKey:@"scheduledCollectTimes"];
     self.editingIndex = NSNotFound;
     [self.saveButton setTitle:@"添加时间" forState:UIControlStateNormal];
     [self.tableView reloadData];
@@ -1300,7 +1409,7 @@ static void installEarnEnergyCollector(id controller) {
     if (row < times.count) {
         [times removeObjectAtIndex:row];
         [AntForestManager sharedInstance].scheduledTimes = times;
-        [NSUserDefaults.standardUserDefaults setObject:times forKey:@"scheduledCollectTimes"];
+        [[AntForestManager sharedInstance] setUserObject:times forKey:@"scheduledCollectTimes"];
         [self.tableView reloadData];
         [self updateEmptyState];
     }
@@ -1339,7 +1448,7 @@ static void installEarnEnergyCollector(id controller) {
         }
         [times sortUsingSelector:@selector(compare:)];
         [AntForestManager sharedInstance].scheduledTimes = times;
-        [NSUserDefaults.standardUserDefaults setObject:times forKey:@"scheduledCollectTimes"];
+        [[AntForestManager sharedInstance] setUserObject:times forKey:@"scheduledCollectTimes"];
         [weakSelf.tableView reloadData];
         [weakSelf updateEmptyState];
     }]];
@@ -1347,7 +1456,7 @@ static void installEarnEnergyCollector(id controller) {
 }
 - (void)tableView:(UITableView *)tableView commitEditingStyle:(UITableViewCellEditingStyle)style forRowAtIndexPath:(NSIndexPath *)indexPath {
     if (style != UITableViewCellEditingStyleDelete) return;
-    NSMutableArray *times = [[AntForestManager sharedInstance].scheduledTimes mutableCopy]; [times removeObjectAtIndex:indexPath.row]; [AntForestManager sharedInstance].scheduledTimes = times; [NSUserDefaults.standardUserDefaults setObject:times forKey:@"scheduledCollectTimes"]; [tableView deleteRowsAtIndexPaths:@[indexPath] withRowAnimation:UITableViewRowAnimationAutomatic];
+    NSMutableArray *times = [[AntForestManager sharedInstance].scheduledTimes mutableCopy]; [times removeObjectAtIndex:indexPath.row]; [AntForestManager sharedInstance].scheduledTimes = times; [[AntForestManager sharedInstance] setUserObject:times forKey:@"scheduledCollectTimes"]; [tableView deleteRowsAtIndexPaths:@[indexPath] withRowAnimation:UITableViewRowAnimationAutomatic];
     [self updateEmptyState];
 }
 @end
@@ -1402,18 +1511,22 @@ static void installEarnEnergyCollector(id controller) {
         [self.tableView.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor],
         [self.tableView.bottomAnchor constraintEqualToAnchor:self.view.bottomAnchor],
     ]];
+    [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(onAccountSwitched) name:@"AntForestAccountSwitched" object:nil];
 }
 
+- (void)dealloc { [[NSNotificationCenter defaultCenter] removeObserver:self]; }
+- (void)onAccountSwitched { [self.tableView reloadData]; }
 - (void)close { [self.navigationController popViewControllerAnimated:YES]; }
 - (void)addTime {
     NSDateFormatter *formatter = [[NSDateFormatter alloc] init]; formatter.dateFormat = @"HH:mm";
     NSString *time = [formatter stringFromDate:self.picker.date];
-    NSMutableArray *times = [AntForestManager.sharedInstance.waterScheduledTimes mutableCopy] ?: NSMutableArray.array;
+    AntForestManager *manager = AntForestManager.sharedInstance;
+    NSMutableArray *times = [manager.waterScheduledTimes mutableCopy] ?: NSMutableArray.array;
     if (self.editingIndex != NSNotFound) [times removeObjectAtIndex:self.editingIndex];
     if (![times containsObject:time]) [times addObject:time];
     [times sortUsingSelector:@selector(compare:)];
-    AntForestManager.sharedInstance.waterScheduledTimes = times;
-    [NSUserDefaults.standardUserDefaults setObject:times forKey:@"waterScheduledTimes"];
+    manager.waterScheduledTimes = times;
+    [manager setUserObject:times forKey:@"waterScheduledTimes"];
     self.editingIndex = NSNotFound;
     [self.saveButton setTitle:@"添加时间" forState:UIControlStateNormal];
     [self.tableView reloadData];
@@ -1451,7 +1564,7 @@ static void installEarnEnergyCollector(id controller) {
     if (row < times.count) {
         [times removeObjectAtIndex:row];
         AntForestManager.sharedInstance.waterScheduledTimes = times;
-        [NSUserDefaults.standardUserDefaults setObject:times forKey:@"waterScheduledTimes"];
+        [AntForestManager.sharedInstance setUserObject:times forKey:@"waterScheduledTimes"];
         [self.tableView reloadData];
     }
 }
@@ -1489,14 +1602,14 @@ static void installEarnEnergyCollector(id controller) {
         }
         [times sortUsingSelector:@selector(compare:)];
         AntForestManager.sharedInstance.waterScheduledTimes = times;
-        [NSUserDefaults.standardUserDefaults setObject:times forKey:@"waterScheduledTimes"];
+        [AntForestManager.sharedInstance setUserObject:times forKey:@"waterScheduledTimes"];
         [weakSelf.tableView reloadData];
     }]];
     [self presentViewController:alert animated:YES completion:nil];
 }
 - (void)tableView:(UITableView *)tableView commitEditingStyle:(UITableViewCellEditingStyle)style forRowAtIndexPath:(NSIndexPath *)indexPath {
     if (style != UITableViewCellEditingStyleDelete) return;
-    NSMutableArray *times = [AntForestManager.sharedInstance.waterScheduledTimes mutableCopy]; [times removeObjectAtIndex:indexPath.row]; AntForestManager.sharedInstance.waterScheduledTimes = times; [NSUserDefaults.standardUserDefaults setObject:times forKey:@"waterScheduledTimes"]; [tableView deleteRowsAtIndexPaths:@[indexPath] withRowAnimation:UITableViewRowAnimationAutomatic];
+    NSMutableArray *times = [AntForestManager.sharedInstance.waterScheduledTimes mutableCopy]; [times removeObjectAtIndex:indexPath.row]; AntForestManager.sharedInstance.waterScheduledTimes = times; [AntForestManager.sharedInstance setUserObject:times forKey:@"waterScheduledTimes"]; [tableView deleteRowsAtIndexPaths:@[indexPath] withRowAnimation:UITableViewRowAnimationAutomatic];
 }
 @end
 
@@ -1519,18 +1632,21 @@ static void installEarnEnergyCollector(id controller) {
     UILabel *launchLabel = [[UILabel alloc] init]; launchLabel.text = @"打开蚂蚁森林自动浇水"; launchLabel.font = [UIFont systemFontOfSize:15 weight:UIFontWeightSemibold]; launchLabel.translatesAutoresizingMaskIntoConstraints = NO;
     UILabel *launchDetail = [[UILabel alloc] init]; launchDetail.text = @"进入森林首页时触发一次"; launchDetail.font = [UIFont systemFontOfSize:12]; launchDetail.textColor = UIColor.secondaryLabelColor; launchDetail.translatesAutoresizingMaskIntoConstraints = NO;
     UISwitch *launchSwitch = [[UISwitch alloc] init]; launchSwitch.on = AntForestManager.sharedInstance.enableWaterOnLaunch; [launchSwitch addTarget:self action:@selector(toggleWaterOnLaunch:) forControlEvents:UIControlEventValueChanged]; launchSwitch.translatesAutoresizingMaskIntoConstraints = NO;
+    self.launchSwitch = launchSwitch;
     
     UIView *div1 = [[UIView alloc] init]; div1.backgroundColor = UIColor.systemGray5Color; div1.translatesAutoresizingMaskIntoConstraints = NO;
     
     UILabel *autoLabel = [[UILabel alloc] init]; autoLabel.text = @"启用定时自动浇水"; autoLabel.font = [UIFont systemFontOfSize:15 weight:UIFontWeightSemibold]; autoLabel.translatesAutoresizingMaskIntoConstraints = NO;
     UILabel *autoDetail = [[UILabel alloc] init]; autoDetail.text = @"按设定时刻在后台定时浇水"; autoDetail.font = [UIFont systemFontOfSize:12]; autoDetail.textColor = UIColor.secondaryLabelColor; autoDetail.translatesAutoresizingMaskIntoConstraints = NO;
     UISwitch *autoSwitch = [[UISwitch alloc] init]; autoSwitch.on = AntForestManager.sharedInstance.enableAutoWater; [autoSwitch addTarget:self action:@selector(toggleAutoWater:) forControlEvents:UIControlEventValueChanged]; autoSwitch.translatesAutoresizingMaskIntoConstraints = NO;
+    self.autoSwitch = autoSwitch;
     
     UIView *div1b = [[UIView alloc] init]; div1b.backgroundColor = UIColor.systemGray5Color; div1b.translatesAutoresizingMaskIntoConstraints = NO;
     
     UILabel *remindLabel = [[UILabel alloc] init]; remindLabel.text = @"提醒对方来收"; remindLabel.font = [UIFont systemFontOfSize:15 weight:UIFontWeightSemibold]; remindLabel.translatesAutoresizingMaskIntoConstraints = NO;
     UILabel *remindDetail = [[UILabel alloc] init]; remindDetail.text = @"浇水后发送支付宝聊天提醒消息（sendChat=Y）"; remindDetail.font = [UIFont systemFontOfSize:12]; remindDetail.textColor = UIColor.secondaryLabelColor; remindDetail.translatesAutoresizingMaskIntoConstraints = NO;
     UISwitch *remindSwitch = [[UISwitch alloc] init]; remindSwitch.on = AntForestManager.sharedInstance.waterReminderEnabled; [remindSwitch addTarget:self action:@selector(toggleReminder:) forControlEvents:UIControlEventValueChanged]; remindSwitch.translatesAutoresizingMaskIntoConstraints = NO;
+    self.remindSwitch = remindSwitch;
     
     [card1 addSubview:launchLabel]; [card1 addSubview:launchDetail]; [card1 addSubview:launchSwitch];
     [card1 addSubview:div1];
@@ -1549,6 +1665,7 @@ static void installEarnEnergyCollector(id controller) {
     amount.selectedSegmentIndex = index;
     [amount addTarget:self action:@selector(changeAmount:) forControlEvents:UIControlEventValueChanged];
     amount.translatesAutoresizingMaskIntoConstraints = NO;
+    self.amountControl = amount;
     
     UIView *div2 = [[UIView alloc] init]; div2.backgroundColor = UIColor.systemGray5Color; div2.translatesAutoresizingMaskIntoConstraints = NO;
     
@@ -1634,6 +1751,7 @@ static void installEarnEnergyCollector(id controller) {
     self.tableView = [[UITableView alloc] initWithFrame:self.view.bounds style:UITableViewStyleInsetGrouped]; self.tableView.dataSource = self; self.tableView.delegate = self; self.tableView.tableHeaderView = options; self.tableView.allowsMultipleSelection = YES; self.tableView.translatesAutoresizingMaskIntoConstraints = NO;
     [self.view addSubview:self.tableView]; [NSLayoutConstraint activateConstraints:@[[self.tableView.topAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.topAnchor], [self.tableView.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor], [self.tableView.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor], [self.tableView.bottomAnchor constraintEqualToAnchor:self.view.bottomAnchor]]];
     [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(reloadFriends) name:@"WaterFriendListUpdated" object:nil];
+    [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(onAccountSwitched) name:@"AntForestAccountSwitched" object:nil];
     [self reloadFriends];
 }
 
@@ -1778,11 +1896,20 @@ static NSArray<NSString *> *portSortedFriendIdsForSelection(NSArray<NSString *> 
     }]] : self.friendIds;
     [self.tableView reloadData];
 }
+- (void)dealloc { [[NSNotificationCenter defaultCenter] removeObserver:self]; }
+- (void)onAccountSwitched {
+    AntForestManager *m = AntForestManager.sharedInstance;
+    self.launchSwitch.on = m.enableWaterOnLaunch;
+    self.autoSwitch.on = m.enableAutoWater;
+    self.remindSwitch.on = m.waterReminderEnabled;
+    self.amountControl.selectedSegmentIndex = MAX(0, MIN(3, m.waterEnergyId - 39));
+    [self reloadFriends];
+}
 - (void)refreshFriends { [AntForestManager.sharedInstance refreshWaterFriends]; }
-- (void)toggleWaterOnLaunch:(UISwitch *)sender { AntForestManager.sharedInstance.enableWaterOnLaunch = sender.on; [NSUserDefaults.standardUserDefaults setBool:sender.on forKey:@"enableWaterOnLaunch"]; [AntForestManager.sharedInstance recordStage:[NSString stringWithFormat:@"收取 · 打开蚂蚁森林自动浇水已%@", sender.on ? @"开启" : @"关闭"]]; }
-- (void)toggleAutoWater:(UISwitch *)sender { AntForestManager *m = AntForestManager.sharedInstance; m.enableAutoWater = sender.on; [NSUserDefaults.standardUserDefaults setBool:sender.on forKey:@"enableAutoWater"]; if (sender.on) [m startScheduledWaterTimer]; else { [m.scheduledWaterTimer invalidate]; m.scheduledWaterTimer = nil; } }
-- (void)changeAmount:(UISegmentedControl *)sender { AntForestManager.sharedInstance.waterEnergyId = 39 + sender.selectedSegmentIndex; [NSUserDefaults.standardUserDefaults setInteger:AntForestManager.sharedInstance.waterEnergyId forKey:@"waterEnergyId"]; }
-- (void)toggleReminder:(UISwitch *)sender { AntForestManager.sharedInstance.waterReminderEnabled = sender.on; [NSUserDefaults.standardUserDefaults setBool:sender.on forKey:@"waterReminderEnabled"]; }
+- (void)toggleWaterOnLaunch:(UISwitch *)sender { AntForestManager *m = AntForestManager.sharedInstance; m.enableWaterOnLaunch = sender.on; [m setUserBool:sender.on forKey:@"enableWaterOnLaunch"]; [m recordStage:[NSString stringWithFormat:@"收取 · 打开蚂蚁森林自动浇水已%@", sender.on ? @"开启" : @"关闭"]]; }
+- (void)toggleAutoWater:(UISwitch *)sender { AntForestManager *m = AntForestManager.sharedInstance; m.enableAutoWater = sender.on; [m setUserBool:sender.on forKey:@"enableAutoWater"]; if (sender.on && m.enableGlobalAutomation) [m startScheduledWaterTimer]; else { [m.scheduledWaterTimer invalidate]; m.scheduledWaterTimer = nil; } }
+- (void)changeAmount:(UISegmentedControl *)sender { AntForestManager *m = AntForestManager.sharedInstance; m.waterEnergyId = 39 + sender.selectedSegmentIndex; [m setUserInteger:m.waterEnergyId forKey:@"waterEnergyId"]; }
+- (void)toggleReminder:(UISwitch *)sender { AntForestManager *m = AntForestManager.sharedInstance; m.waterReminderEnabled = sender.on; [m setUserBool:sender.on forKey:@"waterReminderEnabled"]; }
 - (void)showSchedule { [self.navigationController pushViewController:[[AntForestWaterSchedulePanel alloc] init] animated:YES]; }
 - (void)confirmStart {
     AntForestManager *manager = AntForestManager.sharedInstance;
@@ -1809,7 +1936,7 @@ static NSArray<NSString *> *portSortedFriendIdsForSelection(NSArray<NSString *> 
     return cell;
 }
 - (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
-    NSString *uid = self.filteredFriendIds[indexPath.row]; NSMutableArray *selected = [AntForestManager.sharedInstance.waterFriendIds mutableCopy] ?: NSMutableArray.array; if ([selected containsObject:uid]) [selected removeObject:uid]; else [selected addObject:uid]; AntForestManager.sharedInstance.waterFriendIds = selected; [NSUserDefaults.standardUserDefaults setObject:selected forKey:@"waterFriendIds"]; [tableView deselectRowAtIndexPath:indexPath animated:YES]; [self.tableView reloadData];
+    NSString *uid = self.filteredFriendIds[indexPath.row]; NSMutableArray *selected = [AntForestManager.sharedInstance.waterFriendIds mutableCopy] ?: NSMutableArray.array; if ([selected containsObject:uid]) [selected removeObject:uid]; else [selected addObject:uid]; AntForestManager.sharedInstance.waterFriendIds = selected; [AntForestManager.sharedInstance setUserObject:selected forKey:@"waterFriendIds"]; [tableView deselectRowAtIndexPath:indexPath animated:YES]; [self.tableView reloadData];
 }
 @end
 
@@ -1881,6 +2008,7 @@ static void portLayoutTableHeaderTip(UITableView *tableView) {
     portInstallTableHeaderTip(self.tableView, @"严格仅向下方勾选的好友赠送能量雨机会以获取第 2 场；若未勾选任何好友，则只自动收取自己的第 1 场，绝不误送。");
     
     [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(reloadFriends) name:@"WaterFriendListUpdated" object:nil];
+    [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(reloadFriends) name:@"AntForestAccountSwitched" object:nil];
     [self reloadFriends];
     if (!self.friendIds.count) {
         [AntForestManager.sharedInstance refreshWaterFriends];
@@ -1939,7 +2067,7 @@ static void portLayoutTableHeaderTip(UITableView *tableView) {
     if ([selected containsObject:uid]) [selected removeObject:uid];
     else [selected addObject:uid];
     AntForestManager.sharedInstance.energyRainGrantFriends = selected;
-    [NSUserDefaults.standardUserDefaults setObject:selected forKey:@"energyRainGrantFriends"];
+    [AntForestManager.sharedInstance setUserObject:selected forKey:@"energyRainGrantFriends"];
     [tableView deselectRowAtIndexPath:indexPath animated:YES];
     [self.tableView reloadData];
 }
@@ -1994,6 +2122,7 @@ static void portLayoutTableHeaderTip(UITableView *tableView) {
     hireSwitch.on = AntForestManager.sharedInstance.enableManorHire;
     [hireSwitch addTarget:self action:@selector(toggleEnableManorHire:) forControlEvents:UIControlEventValueChanged];
     hireSwitch.translatesAutoresizingMaskIntoConstraints = NO;
+    self.hireSwitch = hireSwitch;
     
     [card1 addSubview:hireLabel];
     [card1 addSubview:hireDetail];
@@ -2036,15 +2165,17 @@ static void portLayoutTableHeaderTip(UITableView *tableView) {
     self.tableView.tableHeaderView = headerWrap;
     
     [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(reloadFriends) name:@"WaterFriendListUpdated" object:nil];
+    [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(reloadFriends) name:@"AntForestAccountSwitched" object:nil];
     [self reloadFriends];
     if (!self.friendIds.count) {
         [AntForestManager.sharedInstance refreshWaterFriends];
     }
 }
 - (void)toggleEnableManorHire:(UISwitch *)sender {
-    AntForestManager.sharedInstance.enableManorHire = sender.on;
-    [NSUserDefaults.standardUserDefaults setBool:sender.on forKey:@"enableManorHire"];
-    [AntForestManager.sharedInstance recordStage:sender.on ? @"蚂蚁庄园：已开启自动雇佣好友小鸡" : @"蚂蚁庄园：已关闭自动雇佣好友小鸡"];
+    AntForestManager *manager = AntForestManager.sharedInstance;
+    manager.enableManorHire = sender.on;
+    [manager setUserBool:sender.on forKey:@"enableManorHire"];
+    [manager recordStage:sender.on ? @"蚂蚁庄园：已开启自动雇佣好友小鸡" : @"蚂蚁庄园：已关闭自动雇佣好友小鸡"];
 }
 - (void)viewDidLayoutSubviews {
     [super viewDidLayoutSubviews];
@@ -2069,6 +2200,9 @@ static void portLayoutTableHeaderTip(UITableView *tableView) {
 - (void)dealloc { [NSNotificationCenter.defaultCenter removeObserver:self]; }
 - (void)reloadFriends {
     AntForestManager *manager = AntForestManager.sharedInstance;
+    if (self.hireSwitch) {
+        self.hireSwitch.on = manager.enableManorHire;
+    }
     self.friendIds = portSortedFriendIdsForSelection(manager.manorHireFriendIds, NO);
     [self updateSearchResultsForSearchController:self.searchController];
 }
@@ -2114,7 +2248,7 @@ static void portLayoutTableHeaderTip(UITableView *tableView) {
     if ([selected containsObject:uid]) [selected removeObject:uid];
     else [selected addObject:uid];
     AntForestManager.sharedInstance.manorHireFriendIds = selected;
-    [NSUserDefaults.standardUserDefaults setObject:selected forKey:@"manorHireFriendIds"];
+    [AntForestManager.sharedInstance setUserObject:selected forKey:@"manorHireFriendIds"];
     [tableView deselectRowAtIndexPath:indexPath animated:YES];
     [self.tableView reloadData];
 }
@@ -2190,6 +2324,17 @@ static void portLayoutTableHeaderTip(UITableView *tableView) {
         
         [save.topAnchor constraintEqualToAnchor:rangeCard.bottomAnchor constant:24], [save.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor constant:20], [save.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor constant:-20], [save.heightAnchor constraintEqualToConstant:48],
     ]];
+    [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(onAccountSwitched) name:@"AntForestAccountSwitched" object:nil];
+}
+
+- (void)dealloc { [[NSNotificationCenter defaultCenter] removeObserver:self]; }
+- (void)onAccountSwitched {
+    AFStepSimulator *simulator = AFStepSimulator.shared;
+    self.enabledSwitch.on = simulator.enabled;
+    self.minField.text = [NSString stringWithFormat:@"%ld", (long)simulator.minStep];
+    self.maxField.text = [NSString stringWithFormat:@"%ld", (long)simulator.maxStep];
+    self.modeControl.selectedSegmentIndex = simulator.mode;
+    [self refreshStatus];
 }
 
 - (UITextField *)numberFieldWithText:(NSString *)text placeholder:(NSString *)placeholder {
@@ -2488,6 +2633,7 @@ static void portLayoutTableHeaderTip(UITableView *tableView) {
     speedControl.selectedSegmentIndex = curSpeedMode;
     [speedControl addTarget:self action:@selector(changeCollectSpeedMode:) forControlEvents:UIControlEventValueChanged];
     speedControl.translatesAutoresizingMaskIntoConstraints = NO;
+    self.speedControl = speedControl;
     [speedCard addSubview:speedIcon];
     [speedCard addSubview:speedTitle];
     [speedCard addSubview:speedDetail];
@@ -2515,38 +2661,40 @@ static void portLayoutTableHeaderTip(UITableView *tableView) {
     UIButton *schedule = [self settingsButtonWithTitle:@"定时收取设置" detail:@"管理每日固定收取时刻" icon:@"calendar" action:@selector(showSchedule)];
     UIButton *step = [self settingsButtonWithTitle:@"步数模拟设置" detail:@"独立配置支付宝可见步数" icon:@"figure.walk" action:@selector(showStepSimulator)];
     UIButton *water = [self settingsButtonWithTitle:@"好友浇水设置" detail:@"选择好友、克数与定时任务" icon:@"drop.fill" action:@selector(showWater)];
+    UIButton *collectWatering = [self settingsButtonWithTitle:@"收取好友浇水能量" detail:@"单独收取好友浇水赠送的能量球（默认关闭，与自动窃取好友能量分开）" icon:@"drop" action:nil];
+    UISwitch *collectWateringSwitch = [[UISwitch alloc] init]; collectWateringSwitch.on = AntForestManager.sharedInstance.enableCollectWateringBubbles; collectWateringSwitch.translatesAutoresizingMaskIntoConstraints = NO; [collectWateringSwitch addTarget:self action:@selector(toggleCollectWateringBubbles:) forControlEvents:UIControlEventValueChanged]; [collectWatering addSubview:collectWateringSwitch]; self.collectWateringSwitch = collectWateringSwitch;
     NSUInteger rainGrantCount = AntForestManager.sharedInstance.energyRainGrantFriends.count;
     NSString *rainGrantDetail = [NSString stringWithFormat:@"已选 %lu 位好友；森林首页后台满分收能量雨，仅向已选好友赠送以获第 2 场（未选不送）", (unsigned long)rainGrantCount];
     UIButton *rainGrant = [self settingsButtonWithTitle:@"能量雨赠送好友" detail:rainGrantDetail icon:@"cloud.rain.fill" action:@selector(showRainGrant)];
     self.rainGrantButton = rainGrant;
     UIButton *revive = [self settingsButtonWithTitle:@"自动复活好友过期能量" detail:@"森林首页后台自动复活好友过期能量（每日最多 6 位）" icon:@"heart.circle.fill" action:nil];
-    UISwitch *reviveSwitch = [[UISwitch alloc] init]; reviveSwitch.on = AntForestManager.sharedInstance.enableAutoRevive; reviveSwitch.translatesAutoresizingMaskIntoConstraints = NO; [reviveSwitch addTarget:self action:@selector(toggleAutoRevive:) forControlEvents:UIControlEventValueChanged]; [revive addSubview:reviveSwitch];
+    UISwitch *reviveSwitch = [[UISwitch alloc] init]; reviveSwitch.on = AntForestManager.sharedInstance.enableAutoRevive; reviveSwitch.translatesAutoresizingMaskIntoConstraints = NO; [reviveSwitch addTarget:self action:@selector(toggleAutoRevive:) forControlEvents:UIControlEventValueChanged]; [revive addSubview:reviveSwitch]; self.reviveSwitch = reviveSwitch;
     UIButton *earn = [self settingsButtonWithTitle:@"赚能量（打地鼠玩法）" detail:@"森林首页后台自动 6 秒拼手速打地鼠（兼容模式），进活动页时继续辅助点击" icon:@"hand.tap.fill" action:nil];
-    UISwitch *earnSwitch = [[UISwitch alloc] init]; earnSwitch.on = AntForestManager.sharedInstance.enableAutoEarn; earnSwitch.translatesAutoresizingMaskIntoConstraints = NO; [earnSwitch addTarget:self action:@selector(toggleAutoEarn:) forControlEvents:UIControlEventValueChanged]; [earn addSubview:earnSwitch];
+    UISwitch *earnSwitch = [[UISwitch alloc] init]; earnSwitch.on = AntForestManager.sharedInstance.enableAutoEarn; earnSwitch.translatesAutoresizingMaskIntoConstraints = NO; [earnSwitch addTarget:self action:@selector(toggleAutoEarn:) forControlEvents:UIControlEventValueChanged]; [earn addSubview:earnSwitch]; self.earnSwitch = earnSwitch;
     UIButton *ocean = [self settingsButtonWithTitle:@"神奇海洋（清理与迎回）" detail:@"森林首页后台自动清理自己与好友海域、收集拼图并欢迎伙伴回家" icon:@"sparkles" action:nil];
-    UISwitch *oceanSwitch = [[UISwitch alloc] init]; oceanSwitch.on = AntForestManager.sharedInstance.enableCleanOcean; oceanSwitch.translatesAutoresizingMaskIntoConstraints = NO; [oceanSwitch addTarget:self action:@selector(toggleCleanOcean:) forControlEvents:UIControlEventValueChanged]; [ocean addSubview:oceanSwitch];
+    UISwitch *oceanSwitch = [[UISwitch alloc] init]; oceanSwitch.on = AntForestManager.sharedInstance.enableCleanOcean; oceanSwitch.translatesAutoresizingMaskIntoConstraints = NO; [oceanSwitch addTarget:self action:@selector(toggleCleanOcean:) forControlEvents:UIControlEventValueChanged]; [ocean addSubview:oceanSwitch]; self.oceanSwitch = oceanSwitch;
     UIButton *oceanTasks = [self settingsButtonWithTitle:@"神奇海洋（任务与答题）" detail:@"森林首页后台自动完成海洋日常任务、每日答题与拼图领奖" icon:@"sparkles.rectangle.stack.fill" action:nil];
-    UISwitch *oceanTasksSwitch = [[UISwitch alloc] init]; oceanTasksSwitch.on = AntForestManager.sharedInstance.enableAutoOceanTasks; oceanTasksSwitch.translatesAutoresizingMaskIntoConstraints = NO; [oceanTasksSwitch addTarget:self action:@selector(toggleAutoOceanTasks:) forControlEvents:UIControlEventValueChanged]; [oceanTasks addSubview:oceanTasksSwitch];
+    UISwitch *oceanTasksSwitch = [[UISwitch alloc] init]; oceanTasksSwitch.on = AntForestManager.sharedInstance.enableAutoOceanTasks; oceanTasksSwitch.translatesAutoresizingMaskIntoConstraints = NO; [oceanTasksSwitch addTarget:self action:@selector(toggleAutoOceanTasks:) forControlEvents:UIControlEventValueChanged]; [oceanTasks addSubview:oceanTasksSwitch]; self.oceanTasksSwitch = oceanTasksSwitch;
     NSString *currentRewardStartTime = AntForestManager.sharedInstance.rewardTaskStartTime ?: @"07:00";
     NSString *rewardDetail = [NSString stringWithFormat:@"每日 %@ 开启（点击改时刻）；森林首页后台自动签到、领奖励/阶梯奖、寻宝与绿洲乐园任务/开宝箱", currentRewardStartTime];
     UIButton *reward = [self settingsButtonWithTitle:@"领奖励 & 森林寻宝 & 绿洲乐园" detail:rewardDetail icon:@"gift.fill" action:@selector(showRewardTimePicker)];
     self.rewardButton = reward;
-    UISwitch *rewardSwitch = [[UISwitch alloc] init]; rewardSwitch.on = AntForestManager.sharedInstance.enableAutoRewardTasks; rewardSwitch.translatesAutoresizingMaskIntoConstraints = NO; [rewardSwitch addTarget:self action:@selector(toggleAutoRewardTasks:) forControlEvents:UIControlEventValueChanged]; [reward addSubview:rewardSwitch];
+    UISwitch *rewardSwitch = [[UISwitch alloc] init]; rewardSwitch.on = AntForestManager.sharedInstance.enableAutoRewardTasks; rewardSwitch.translatesAutoresizingMaskIntoConstraints = NO; [rewardSwitch addTarget:self action:@selector(toggleAutoRewardTasks:) forControlEvents:UIControlEventValueChanged]; [reward addSubview:rewardSwitch]; self.rewardSwitch = rewardSwitch;
     
     UIButton *aiFish = [self settingsButtonWithTitle:@"AI摸鱼（任务与自动摸鱼）" detail:@"森林首页后台自动完成摸鱼任务、连摸领能量、救鱼与心动小鱼点赞赚能量" icon:@"fish.fill" action:nil];
-    UISwitch *aiFishSwitch = [[UISwitch alloc] init]; aiFishSwitch.on = AntForestManager.sharedInstance.enableAutoAIFish; aiFishSwitch.translatesAutoresizingMaskIntoConstraints = NO; [aiFishSwitch addTarget:self action:@selector(toggleAutoAIFish:) forControlEvents:UIControlEventValueChanged]; [aiFish addSubview:aiFishSwitch];
+    UISwitch *aiFishSwitch = [[UISwitch alloc] init]; aiFishSwitch.on = AntForestManager.sharedInstance.enableAutoAIFish; aiFishSwitch.translatesAutoresizingMaskIntoConstraints = NO; [aiFishSwitch addTarget:self action:@selector(toggleAutoAIFish:) forControlEvents:UIControlEventValueChanged]; [aiFish addSubview:aiFishSwitch]; self.aiFishSwitch = aiFishSwitch;
     
     UIButton *dodoTasks = [self settingsButtonWithTitle:@"神奇物种（任务与抽卡）" detail:@"森林首页后台自动每日免费抽卡（平日1次/周末2次）、V2刮刮卡领能量并完成物种任务领奖" icon:@"pawprint.fill" action:nil];
-    UISwitch *dodoTasksSwitch = [[UISwitch alloc] init]; dodoTasksSwitch.on = AntForestManager.sharedInstance.enableAutoDodoTasks; dodoTasksSwitch.translatesAutoresizingMaskIntoConstraints = NO; [dodoTasksSwitch addTarget:self action:@selector(toggleAutoDodoTasks:) forControlEvents:UIControlEventValueChanged]; [dodoTasks addSubview:dodoTasksSwitch];
+    UISwitch *dodoTasksSwitch = [[UISwitch alloc] init]; dodoTasksSwitch.on = AntForestManager.sharedInstance.enableAutoDodoTasks; dodoTasksSwitch.translatesAutoresizingMaskIntoConstraints = NO; [dodoTasksSwitch addTarget:self action:@selector(toggleAutoDodoTasks:) forControlEvents:UIControlEventValueChanged]; [dodoTasks addSubview:dodoTasksSwitch]; self.dodoTasksSwitch = dodoTasksSwitch;
     
     UIButton *farmTasks = [self settingsButtonWithTitle:@"芭芭农场（做任务集肥料）" detail:@"森林首页后台自动签到、领小鸡肥与做部分浏览/抽奖任务（进农场可补做更多）" icon:@"leaf.circle.fill" action:nil];
-    UISwitch *farmTasksSwitch = [[UISwitch alloc] init]; farmTasksSwitch.on = AntForestManager.sharedInstance.enableAutoFarmTasks; farmTasksSwitch.translatesAutoresizingMaskIntoConstraints = NO; [farmTasksSwitch addTarget:self action:@selector(toggleAutoFarmTasks:) forControlEvents:UIControlEventValueChanged]; [farmTasks addSubview:farmTasksSwitch];
+    UISwitch *farmTasksSwitch = [[UISwitch alloc] init]; farmTasksSwitch.on = AntForestManager.sharedInstance.enableAutoFarmTasks; farmTasksSwitch.translatesAutoresizingMaskIntoConstraints = NO; [farmTasksSwitch addTarget:self action:@selector(toggleAutoFarmTasks:) forControlEvents:UIControlEventValueChanged]; [farmTasks addSubview:farmTasksSwitch]; self.farmTasksSwitch = farmTasksSwitch;
     
     UIButton *goldenBean = [self settingsButtonWithTitle:@"金豆夺宝（攒豆联动抽抽乐）" detail:@"零消耗自动签到、求签、收浮豆、做金豆任务、金猫矿工挖矿与砸蛋，联动领农场抽抽乐机会（不消耗肥料换豆）" icon:@"sparkles" action:nil];
-    UISwitch *goldenBeanSwitch = [[UISwitch alloc] init]; goldenBeanSwitch.on = AntForestManager.sharedInstance.enableAutoGoldenBean; goldenBeanSwitch.translatesAutoresizingMaskIntoConstraints = NO; [goldenBeanSwitch addTarget:self action:@selector(toggleAutoGoldenBean:) forControlEvents:UIControlEventValueChanged]; [goldenBean addSubview:goldenBeanSwitch];
+    UISwitch *goldenBeanSwitch = [[UISwitch alloc] init]; goldenBeanSwitch.on = AntForestManager.sharedInstance.enableAutoGoldenBean; goldenBeanSwitch.translatesAutoresizingMaskIntoConstraints = NO; [goldenBeanSwitch addTarget:self action:@selector(toggleAutoGoldenBean:) forControlEvents:UIControlEventValueChanged]; [goldenBean addSubview:goldenBeanSwitch]; self.goldenBeanSwitch = goldenBeanSwitch;
     
     UIButton *manorTasks = [self settingsButtonWithTitle:@"蚂蚁庄园" detail:@"随后台循环持续监控喂食、召回、驱赶、补雇与收蛋/收肥，活跃期自动签到/答题/厨房/抽抽乐任务/领饲料" icon:@"oval.portrait.fill" action:nil];
-    UISwitch *manorTasksSwitch = [[UISwitch alloc] init]; manorTasksSwitch.on = AntForestManager.sharedInstance.enableAutoManor; manorTasksSwitch.translatesAutoresizingMaskIntoConstraints = NO; [manorTasksSwitch addTarget:self action:@selector(toggleAutoManor:) forControlEvents:UIControlEventValueChanged]; [manorTasks addSubview:manorTasksSwitch];
+    UISwitch *manorTasksSwitch = [[UISwitch alloc] init]; manorTasksSwitch.on = AntForestManager.sharedInstance.enableAutoManor; manorTasksSwitch.translatesAutoresizingMaskIntoConstraints = NO; [manorTasksSwitch addTarget:self action:@selector(toggleAutoManor:) forControlEvents:UIControlEventValueChanged]; [manorTasks addSubview:manorTasksSwitch]; self.manorTasksSwitch = manorTasksSwitch;
     
     BOOL manorHireEnabled = AntForestManager.sharedInstance.enableManorHire;
     NSUInteger manorHireCount = AntForestManager.sharedInstance.manorHireFriendIds.count;
@@ -2559,12 +2707,12 @@ static void portLayoutTableHeaderTip(UITableView *tableView) {
     self.manorHireButton = manorHire;
     
     UIButton *patrolNew = [self settingsButtonWithTitle:@"新版保护地（大富翁）" detail:@"森林首页后台自动完成巡护步数任务、领机会、掷骰子并确认事件" icon:@"dice.fill" action:nil];
-    UISwitch *patrolNewSwitch = [[UISwitch alloc] init]; patrolNewSwitch.on = AntForestManager.sharedInstance.enableAutoPatrolNew; patrolNewSwitch.translatesAutoresizingMaskIntoConstraints = NO; [patrolNewSwitch addTarget:self action:@selector(toggleAutoPatrolNew:) forControlEvents:UIControlEventValueChanged]; [patrolNew addSubview:patrolNewSwitch];
+    UISwitch *patrolNewSwitch = [[UISwitch alloc] init]; patrolNewSwitch.on = AntForestManager.sharedInstance.enableAutoPatrolNew; patrolNewSwitch.translatesAutoresizingMaskIntoConstraints = NO; [patrolNewSwitch addTarget:self action:@selector(toggleAutoPatrolNew:) forControlEvents:UIControlEventValueChanged]; [patrolNew addSubview:patrolNewSwitch]; self.patrolNewSwitch = patrolNewSwitch;
     
     UIButton *ecoLife = [self settingsButtonWithTitle:@"光盘行动与绿色打卡" detail:@"森林首页后台自动绿色打卡与光盘行动（首次需手动光盘打卡1次缓存照片ID）" icon:@"fork.knife.circle.fill" action:nil];
-    UISwitch *ecoLifeSwitch = [[UISwitch alloc] init]; ecoLifeSwitch.on = AntForestManager.sharedInstance.enableAutoEcoLife; ecoLifeSwitch.translatesAutoresizingMaskIntoConstraints = NO; [ecoLifeSwitch addTarget:self action:@selector(toggleAutoEcoLife:) forControlEvents:UIControlEventValueChanged]; [ecoLife addSubview:ecoLifeSwitch];
+    UISwitch *ecoLifeSwitch = [[UISwitch alloc] init]; ecoLifeSwitch.on = AntForestManager.sharedInstance.enableAutoEcoLife; ecoLifeSwitch.translatesAutoresizingMaskIntoConstraints = NO; [ecoLifeSwitch addTarget:self action:@selector(toggleAutoEcoLife:) forControlEvents:UIControlEventValueChanged]; [ecoLife addSubview:ecoLifeSwitch]; self.ecoLifeSwitch = ecoLifeSwitch;
     
-    [contentView addSubview:quietTipCard]; [contentView addSubview:speedCard]; [contentView addSubview:riskCooldown]; [contentView addSubview:schedule]; [contentView addSubview:step]; [contentView addSubview:water]; [contentView addSubview:rainGrant]; [contentView addSubview:revive]; [contentView addSubview:earn]; [contentView addSubview:ocean]; [contentView addSubview:oceanTasks]; [contentView addSubview:reward]; [contentView addSubview:aiFish]; [contentView addSubview:dodoTasks]; [contentView addSubview:farmTasks]; [contentView addSubview:goldenBean]; [contentView addSubview:manorTasks]; [contentView addSubview:manorHire]; [contentView addSubview:patrolNew]; [contentView addSubview:ecoLife];
+    [contentView addSubview:quietTipCard]; [contentView addSubview:speedCard]; [contentView addSubview:riskCooldown]; [contentView addSubview:schedule]; [contentView addSubview:step]; [contentView addSubview:water]; [contentView addSubview:collectWatering]; [contentView addSubview:rainGrant]; [contentView addSubview:revive]; [contentView addSubview:earn]; [contentView addSubview:ocean]; [contentView addSubview:oceanTasks]; [contentView addSubview:reward]; [contentView addSubview:aiFish]; [contentView addSubview:dodoTasks]; [contentView addSubview:farmTasks]; [contentView addSubview:goldenBean]; [contentView addSubview:manorTasks]; [contentView addSubview:manorHire]; [contentView addSubview:patrolNew]; [contentView addSubview:ecoLife];
     [NSLayoutConstraint activateConstraints:@[
         [contentView.topAnchor constraintEqualToAnchor:scrollView.contentLayoutGuide.topAnchor],
         [contentView.leadingAnchor constraintEqualToAnchor:scrollView.contentLayoutGuide.leadingAnchor],
@@ -2578,7 +2726,8 @@ static void portLayoutTableHeaderTip(UITableView *tableView) {
         [schedule.topAnchor constraintEqualToAnchor:riskCooldown.bottomAnchor constant:12], [schedule.leadingAnchor constraintEqualToAnchor:contentView.leadingAnchor constant:16], [schedule.trailingAnchor constraintEqualToAnchor:contentView.trailingAnchor constant:-16], [schedule.heightAnchor constraintEqualToConstant:70],
         [step.topAnchor constraintEqualToAnchor:schedule.bottomAnchor constant:12], [step.leadingAnchor constraintEqualToAnchor:schedule.leadingAnchor], [step.trailingAnchor constraintEqualToAnchor:schedule.trailingAnchor], [step.heightAnchor constraintEqualToConstant:70],
         [water.topAnchor constraintEqualToAnchor:step.bottomAnchor constant:12], [water.leadingAnchor constraintEqualToAnchor:schedule.leadingAnchor], [water.trailingAnchor constraintEqualToAnchor:schedule.trailingAnchor], [water.heightAnchor constraintEqualToConstant:70],
-        [rainGrant.topAnchor constraintEqualToAnchor:water.bottomAnchor constant:12], [rainGrant.leadingAnchor constraintEqualToAnchor:schedule.leadingAnchor], [rainGrant.trailingAnchor constraintEqualToAnchor:schedule.trailingAnchor], [rainGrant.heightAnchor constraintEqualToConstant:70],
+        [collectWatering.topAnchor constraintEqualToAnchor:water.bottomAnchor constant:12], [collectWatering.leadingAnchor constraintEqualToAnchor:schedule.leadingAnchor], [collectWatering.trailingAnchor constraintEqualToAnchor:schedule.trailingAnchor], [collectWatering.heightAnchor constraintEqualToConstant:70],
+        [rainGrant.topAnchor constraintEqualToAnchor:collectWatering.bottomAnchor constant:12], [rainGrant.leadingAnchor constraintEqualToAnchor:schedule.leadingAnchor], [rainGrant.trailingAnchor constraintEqualToAnchor:schedule.trailingAnchor], [rainGrant.heightAnchor constraintEqualToConstant:70],
         [revive.topAnchor constraintEqualToAnchor:rainGrant.bottomAnchor constant:12], [revive.leadingAnchor constraintEqualToAnchor:schedule.leadingAnchor], [revive.trailingAnchor constraintEqualToAnchor:schedule.trailingAnchor], [revive.heightAnchor constraintEqualToConstant:70],
         [earn.topAnchor constraintEqualToAnchor:revive.bottomAnchor constant:12], [earn.leadingAnchor constraintEqualToAnchor:schedule.leadingAnchor], [earn.trailingAnchor constraintEqualToAnchor:schedule.trailingAnchor], [earn.heightAnchor constraintEqualToConstant:70],
         [ocean.topAnchor constraintEqualToAnchor:earn.bottomAnchor constant:12], [ocean.leadingAnchor constraintEqualToAnchor:schedule.leadingAnchor], [ocean.trailingAnchor constraintEqualToAnchor:schedule.trailingAnchor], [ocean.heightAnchor constraintEqualToConstant:70],
@@ -2594,6 +2743,7 @@ static void portLayoutTableHeaderTip(UITableView *tableView) {
         [ecoLife.topAnchor constraintEqualToAnchor:patrolNew.bottomAnchor constant:12], [ecoLife.leadingAnchor constraintEqualToAnchor:schedule.leadingAnchor], [ecoLife.trailingAnchor constraintEqualToAnchor:schedule.trailingAnchor], [ecoLife.heightAnchor constraintEqualToConstant:70],
         [ecoLife.bottomAnchor constraintEqualToAnchor:contentView.bottomAnchor constant:-24],
         
+        [collectWateringSwitch.trailingAnchor constraintEqualToAnchor:collectWatering.trailingAnchor constant:-18], [collectWateringSwitch.centerYAnchor constraintEqualToAnchor:collectWatering.centerYAnchor],
         [reviveSwitch.trailingAnchor constraintEqualToAnchor:revive.trailingAnchor constant:-18], [reviveSwitch.centerYAnchor constraintEqualToAnchor:revive.centerYAnchor],
         [earnSwitch.trailingAnchor constraintEqualToAnchor:earn.trailingAnchor constant:-18], [earnSwitch.centerYAnchor constraintEqualToAnchor:earn.centerYAnchor],
         [oceanSwitch.trailingAnchor constraintEqualToAnchor:ocean.trailingAnchor constant:-18], [oceanSwitch.centerYAnchor constraintEqualToAnchor:ocean.centerYAnchor],
@@ -2607,6 +2757,58 @@ static void portLayoutTableHeaderTip(UITableView *tableView) {
         [patrolNewSwitch.trailingAnchor constraintEqualToAnchor:patrolNew.trailingAnchor constant:-18], [patrolNewSwitch.centerYAnchor constraintEqualToAnchor:patrolNew.centerYAnchor],
         [ecoLifeSwitch.trailingAnchor constraintEqualToAnchor:ecoLife.trailingAnchor constant:-18], [ecoLifeSwitch.centerYAnchor constraintEqualToAnchor:ecoLife.centerYAnchor],
     ]];
+    [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(syncSettingsControls) name:@"AntForestAccountSwitched" object:nil];
+}
+
+- (void)dealloc { [[NSNotificationCenter defaultCenter] removeObserver:self]; }
+- (void)syncSettingsControls {
+    AntForestManager *m = AntForestManager.sharedInstance;
+    NSInteger mode = m.collectSpeedMode;
+    if (mode < 0 || mode > 2) mode = 0;
+    if (self.speedControl) {
+        self.speedControl.selectedSegmentIndex = mode;
+    }
+    if (self.speedModeDetailLabel) {
+        self.speedModeDetailLabel.text = (mode == 2)
+            ? @"极快速度抢收，容易触发蚂蚁森林封控（自担风险）"
+            : ((mode == 1)
+                ? @"速度稍快一些，收能量更省时"
+                : @"慢速模拟真人，更不容易被限制（推荐）");
+        self.speedModeDetailLabel.textColor = (mode == 2) ? UIColor.systemOrangeColor : UIColor.secondaryLabelColor;
+    }
+    [self updateRiskCooldownButtonAppearance];
+    self.collectWateringSwitch.on = m.enableCollectWateringBubbles;
+    self.reviveSwitch.on = m.enableAutoRevive;
+    self.earnSwitch.on = m.enableAutoEarn;
+    self.oceanSwitch.on = m.enableCleanOcean;
+    self.oceanTasksSwitch.on = m.enableAutoOceanTasks;
+    self.rewardSwitch.on = m.enableAutoRewardTasks;
+    self.aiFishSwitch.on = m.enableAutoAIFish;
+    self.dodoTasksSwitch.on = m.enableAutoDodoTasks;
+    self.farmTasksSwitch.on = m.enableAutoFarmTasks;
+    self.goldenBeanSwitch.on = m.enableAutoGoldenBean;
+    self.manorTasksSwitch.on = m.enableAutoManor;
+    self.patrolNewSwitch.on = m.enableAutoPatrolNew;
+    self.ecoLifeSwitch.on = m.enableAutoEcoLife;
+    [self updateRewardButtonDetail];
+    if (self.rainGrantButton) {
+        UILabel *detailLabel = (UILabel *)[self.rainGrantButton viewWithTag:1002];
+        if (detailLabel) {
+            detailLabel.text = [NSString stringWithFormat:@"已选 %lu 位好友；森林首页后台满分收能量雨，仅向已选好友赠送以获第 2 场（未选不送）", (unsigned long)m.energyRainGrantFriends.count];
+        }
+    }
+    if (self.manorHireButton) {
+        UILabel *detailLabel = (UILabel *)[self.manorHireButton viewWithTag:1002];
+        if (detailLabel) {
+            BOOL manorHireEnabled = m.enableManorHire;
+            NSUInteger manorHireCount = m.manorHireFriendIds.count;
+            detailLabel.text = !manorHireEnabled
+                ? @"已关闭；点击进入可开启自动雇佣并指定好友小鸡打工"
+                : (manorHireCount > 0
+                    ? [NSString stringWithFormat:@"已开启（已选 %lu 位好友）；按顺序顺延补满 2 个打工位，被召回自动补雇", (unsigned long)manorHireCount]
+                    : @"已开启（自动好友榜）；未指定好友时从庄园好友榜自动雇佣");
+        }
+    }
 }
 
 - (UIButton *)settingsButtonWithTitle:(NSString *)title detail:(NSString *)detail icon:(NSString *)icon action:(SEL)action {
@@ -2692,7 +2894,7 @@ static void portLayoutTableHeaderTip(UITableView *tableView) {
     [alert addAction:[UIAlertAction actionWithTitle:@"保存设置" style:UIAlertActionStyleDefault handler:^(UIAlertAction * _Nonnull action) {
         NSString *newTime = [formatter stringFromDate:picker.date];
         AntForestManager.sharedInstance.rewardTaskStartTime = newTime;
-        [NSUserDefaults.standardUserDefaults setObject:newTime forKey:@"rewardTaskStartTime"];
+        [AntForestManager.sharedInstance setUserObject:newTime forKey:@"rewardTaskStartTime"];
         [AntForestManager.sharedInstance recordStage:[NSString stringWithFormat:@"领奖励 · 任务每日开始时间已设置为 %@", newTime]];
         [weakSelf updateRewardButtonDetail];
     }]];
@@ -2732,8 +2934,9 @@ static void portLayoutTableHeaderTip(UITableView *tableView) {
 - (void)changeCollectSpeedMode:(UISegmentedControl *)sender {
     NSInteger mode = sender.selectedSegmentIndex;
     if (mode < 0 || mode > 2) mode = 0;
-    AntForestManager.sharedInstance.collectSpeedMode = mode;
-    [NSUserDefaults.standardUserDefaults setInteger:mode forKey:@"collectSpeedMode"];
+    AntForestManager *m = AntForestManager.sharedInstance;
+    m.collectSpeedMode = mode;
+    [m setUserInteger:mode forKey:@"collectSpeedMode"];
     if (self.speedModeDetailLabel) {
         self.speedModeDetailLabel.text = (mode == 2)
             ? @"极快速度抢收，容易触发蚂蚁森林封控（自担风险）"
@@ -2747,20 +2950,37 @@ static void portLayoutTableHeaderTip(UITableView *tableView) {
         : ((mode == 1)
             ? @"收取节奏：已切换为【均衡档】（收能量更快）"
             : @"收取节奏：已切换为【安全档】（慢速防限制推荐）");
-    [AntForestManager.sharedInstance recordStage:modeLog];
+    [m recordStage:modeLog];
 }
-- (void)toggleAutoRevive:(UISwitch *)sender { AntForestManager.sharedInstance.enableAutoRevive = sender.on; [NSUserDefaults.standardUserDefaults setBool:sender.on forKey:@"enableAutoRevive"]; [AntForestManager.sharedInstance recordStage:[NSString stringWithFormat:@"复活能量 · 功能已%@", sender.on ? @"开启" : @"关闭"]]; }
-- (void)toggleAutoEarn:(UISwitch *)sender { AntForestManager.sharedInstance.enableAutoEarn = sender.on; [NSUserDefaults.standardUserDefaults setBool:sender.on forKey:@"enableAutoEarn"]; [AntForestManager.sharedInstance recordStage:[NSString stringWithFormat:@"打地鼠 · 功能已%@", sender.on ? @"开启" : @"关闭"]]; }
-- (void)toggleCleanOcean:(UISwitch *)sender { AntForestManager.sharedInstance.enableCleanOcean = sender.on; [NSUserDefaults.standardUserDefaults setBool:sender.on forKey:@"enableCleanOcean"]; [AntForestManager.sharedInstance recordStage:[NSString stringWithFormat:@"神奇海洋 · 自动清理已%@", sender.on ? @"开启" : @"关闭"]]; }
-- (void)toggleAutoOceanTasks:(UISwitch *)sender { AntForestManager.sharedInstance.enableAutoOceanTasks = sender.on; [NSUserDefaults.standardUserDefaults setBool:sender.on forKey:@"enableAutoOceanTasks"]; [AntForestManager.sharedInstance recordStage:[NSString stringWithFormat:@"神奇海洋 · 自动任务已%@", sender.on ? @"开启" : @"关闭"]]; }
-- (void)toggleAutoRewardTasks:(UISwitch *)sender { AntForestManager.sharedInstance.enableAutoRewardTasks = sender.on; [NSUserDefaults.standardUserDefaults setBool:sender.on forKey:@"enableAutoRewardTasks"]; [AntForestManager.sharedInstance recordStage:[NSString stringWithFormat:@"领奖励与森林寻宝 · 自动处理已%@", sender.on ? @"开启" : @"关闭"]]; }
-- (void)toggleAutoAIFish:(UISwitch *)sender { AntForestManager.sharedInstance.enableAutoAIFish = sender.on; [NSUserDefaults.standardUserDefaults setBool:sender.on forKey:@"enableAutoAIFish"]; [AntForestManager.sharedInstance recordStage:[NSString stringWithFormat:@"AI摸鱼 · 功能已%@", sender.on ? @"开启" : @"关闭"]]; }
-- (void)toggleAutoDodoTasks:(UISwitch *)sender { AntForestManager.sharedInstance.enableAutoDodoTasks = sender.on; [NSUserDefaults.standardUserDefaults setBool:sender.on forKey:@"enableAutoDodoTasks"]; [AntForestManager.sharedInstance recordStage:[NSString stringWithFormat:@"神奇物种 · 自动任务已%@", sender.on ? @"开启" : @"关闭"]]; }
-- (void)toggleAutoFarmTasks:(UISwitch *)sender { AntForestManager.sharedInstance.enableAutoFarmTasks = sender.on; [NSUserDefaults.standardUserDefaults setBool:sender.on forKey:@"enableAutoFarmTasks"]; [AntForestManager.sharedInstance recordStage:[NSString stringWithFormat:@"芭芭农场 · 做任务集肥料已%@", sender.on ? @"开启" : @"关闭"]]; }
-- (void)toggleAutoGoldenBean:(UISwitch *)sender { AntForestManager.sharedInstance.enableAutoGoldenBean = sender.on; [NSUserDefaults.standardUserDefaults setBool:sender.on forKey:@"enableAutoGoldenBean"]; [AntForestManager.sharedInstance recordStage:[NSString stringWithFormat:@"金豆夺宝 · 攒豆联动抽抽乐已%@", sender.on ? @"开启" : @"关闭"]]; }
-- (void)toggleAutoManor:(UISwitch *)sender { AntForestManager.sharedInstance.enableAutoManor = sender.on; [NSUserDefaults.standardUserDefaults setBool:sender.on forKey:@"enableAutoManor"]; [AntForestManager.sharedInstance recordStage:[NSString stringWithFormat:@"蚂蚁庄园 · 功能已%@", sender.on ? @"开启" : @"关闭"]]; }
-- (void)toggleAutoPatrolNew:(UISwitch *)sender { AntForestManager.sharedInstance.enableAutoPatrolNew = sender.on; [NSUserDefaults.standardUserDefaults setBool:sender.on forKey:@"enableAutoPatrolNew"]; [AntForestManager.sharedInstance recordStage:[NSString stringWithFormat:@"新版保护地（大富翁） · 功能已%@", sender.on ? @"开启" : @"关闭"]]; }
-- (void)toggleAutoEcoLife:(UISwitch *)sender { AntForestManager.sharedInstance.enableAutoEcoLife = sender.on; [NSUserDefaults.standardUserDefaults setBool:sender.on forKey:@"enableAutoEcoLife"]; [AntForestManager.sharedInstance recordStage:[NSString stringWithFormat:@"光盘行动与绿色打卡 · 功能已%@", sender.on ? @"开启" : @"关闭"]]; }
+- (void)toggleCollectWateringBubbles:(UISwitch *)sender {
+    AntForestManager *m = AntForestManager.sharedInstance;
+    m.enableCollectWateringBubbles = sender.on;
+    [m setUserBool:sender.on forKey:@"enableCollectWateringBubbles"];
+    [m recordStage:[NSString stringWithFormat:@"收取 · 收取好友浇水能量已%@", sender.on ? @"开启" : @"关闭"]];
+    if (m.enableGlobalAutomation && sender.on && m.enableAutoCollect && m.jsBridge && m.myUserId.length) {
+        [m enqueuePageTaskWithId:@"watering_bubbles_toggle"
+                            name:@"好友浇水能量球收取"
+                     isBusyBlock:nil
+                   minObserveSec:2.0
+                      timeoutSec:15.0
+                      startBlock:^{
+                          [m recordStage:@"收取 · 请求本人首页（含好友浇水球）"];
+                          [m queryMyBubbles];
+                      }];
+    }
+}
+- (void)toggleAutoRevive:(UISwitch *)sender { AntForestManager *m = AntForestManager.sharedInstance; m.enableAutoRevive = sender.on; [m setUserBool:sender.on forKey:@"enableAutoRevive"]; [m recordStage:[NSString stringWithFormat:@"复活能量 · 功能已%@", sender.on ? @"开启" : @"关闭"]]; }
+- (void)toggleAutoEarn:(UISwitch *)sender { AntForestManager *m = AntForestManager.sharedInstance; m.enableAutoEarn = sender.on; [m setUserBool:sender.on forKey:@"enableAutoEarn"]; [m recordStage:[NSString stringWithFormat:@"打地鼠 · 功能已%@", sender.on ? @"开启" : @"关闭"]]; }
+- (void)toggleCleanOcean:(UISwitch *)sender { AntForestManager *m = AntForestManager.sharedInstance; m.enableCleanOcean = sender.on; [m setUserBool:sender.on forKey:@"enableCleanOcean"]; [m recordStage:[NSString stringWithFormat:@"神奇海洋 · 自动清理已%@", sender.on ? @"开启" : @"关闭"]]; }
+- (void)toggleAutoOceanTasks:(UISwitch *)sender { AntForestManager *m = AntForestManager.sharedInstance; m.enableAutoOceanTasks = sender.on; [m setUserBool:sender.on forKey:@"enableAutoOceanTasks"]; [m recordStage:[NSString stringWithFormat:@"神奇海洋 · 自动任务已%@", sender.on ? @"开启" : @"关闭"]]; }
+- (void)toggleAutoRewardTasks:(UISwitch *)sender { AntForestManager *m = AntForestManager.sharedInstance; m.enableAutoRewardTasks = sender.on; [m setUserBool:sender.on forKey:@"enableAutoRewardTasks"]; [m recordStage:[NSString stringWithFormat:@"领奖励与森林寻宝 · 自动处理已%@", sender.on ? @"开启" : @"关闭"]]; }
+- (void)toggleAutoAIFish:(UISwitch *)sender { AntForestManager *m = AntForestManager.sharedInstance; m.enableAutoAIFish = sender.on; [m setUserBool:sender.on forKey:@"enableAutoAIFish"]; [m recordStage:[NSString stringWithFormat:@"AI摸鱼 · 功能已%@", sender.on ? @"开启" : @"关闭"]]; }
+- (void)toggleAutoDodoTasks:(UISwitch *)sender { AntForestManager *m = AntForestManager.sharedInstance; m.enableAutoDodoTasks = sender.on; [m setUserBool:sender.on forKey:@"enableAutoDodoTasks"]; [m recordStage:[NSString stringWithFormat:@"神奇物种 · 自动任务已%@", sender.on ? @"开启" : @"关闭"]]; }
+- (void)toggleAutoFarmTasks:(UISwitch *)sender { AntForestManager *m = AntForestManager.sharedInstance; m.enableAutoFarmTasks = sender.on; [m setUserBool:sender.on forKey:@"enableAutoFarmTasks"]; [m recordStage:[NSString stringWithFormat:@"芭芭农场 · 做任务集肥料已%@", sender.on ? @"开启" : @"关闭"]]; }
+- (void)toggleAutoGoldenBean:(UISwitch *)sender { AntForestManager *m = AntForestManager.sharedInstance; m.enableAutoGoldenBean = sender.on; [m setUserBool:sender.on forKey:@"enableAutoGoldenBean"]; [m recordStage:[NSString stringWithFormat:@"金豆夺宝 · 攒豆联动抽抽乐已%@", sender.on ? @"开启" : @"关闭"]]; }
+- (void)toggleAutoManor:(UISwitch *)sender { AntForestManager *m = AntForestManager.sharedInstance; m.enableAutoManor = sender.on; [m setUserBool:sender.on forKey:@"enableAutoManor"]; [m recordStage:[NSString stringWithFormat:@"蚂蚁庄园 · 功能已%@", sender.on ? @"开启" : @"关闭"]]; }
+- (void)toggleAutoPatrolNew:(UISwitch *)sender { AntForestManager *m = AntForestManager.sharedInstance; m.enableAutoPatrolNew = sender.on; [m setUserBool:sender.on forKey:@"enableAutoPatrolNew"]; [m recordStage:[NSString stringWithFormat:@"新版保护地（大富翁） · 功能已%@", sender.on ? @"开启" : @"关闭"]]; }
+- (void)toggleAutoEcoLife:(UISwitch *)sender { AntForestManager *m = AntForestManager.sharedInstance; m.enableAutoEcoLife = sender.on; [m setUserBool:sender.on forKey:@"enableAutoEcoLife"]; [m recordStage:[NSString stringWithFormat:@"光盘行动与绿色打卡 · 功能已%@", sender.on ? @"开启" : @"关闭"]]; }
 - (void)showChangelog {
     AntForestChangelogPanel *panel = [[AntForestChangelogPanel alloc] init];
     [self.navigationController pushViewController:panel animated:YES];
@@ -2784,9 +3004,19 @@ static void portLayoutTableHeaderTip(UITableView *tableView) {
     titleIcon.translatesAutoresizingMaskIntoConstraints = NO;
     UILabel *title = [[UILabel alloc] init];
     title.text = @"收取记录";
-    title.font = [UIFont boldSystemFontOfSize:22];
+    title.font = [UIFont boldSystemFontOfSize:21];
     title.textColor = [UIColor colorWithRed:0.09 green:0.23 blue:0.16 alpha:1.0];
     title.translatesAutoresizingMaskIntoConstraints = NO;
+
+    self.accountLabel = [[UILabel alloc] init];
+    self.accountLabel.font = [UIFont monospacedDigitSystemFontOfSize:11 weight:UIFontWeightMedium];
+    self.accountLabel.textColor = UIColor.secondaryLabelColor;
+    self.accountLabel.translatesAutoresizingMaskIntoConstraints = NO;
+
+    UIStackView *titleStack = [[UIStackView alloc] initWithArrangedSubviews:@[title, self.accountLabel]];
+    titleStack.axis = UILayoutConstraintAxisVertical;
+    titleStack.spacing = 1;
+    titleStack.translatesAutoresizingMaskIntoConstraints = NO;
 
     UIButton *settingsButton = [self topBarButtonWithIcon:@"gearshape.fill" action:@selector(showSettings) accessibilityLabel:@"功能设置"];
     UIButton *copyButton = [self topBarButtonWithIcon:@"doc.on.doc.fill" action:@selector(copyDiagnosticLogs:) accessibilityLabel:@"复制日志"];
@@ -2806,41 +3036,131 @@ static void portLayoutTableHeaderTip(UITableView *tableView) {
     UIView *divider = [[UIView alloc] init];
     divider.backgroundColor = [UIColor systemGray5Color];
     [divider.widthAnchor constraintEqualToConstant:1].active = YES;
-    [divider.heightAnchor constraintEqualToConstant:44].active = YES;
+    [divider.heightAnchor constraintEqualToConstant:40].active = YES;
     [stats addArrangedSubview:todayStat];
     [stats addArrangedSubview:divider];
     [stats addArrangedSubview:totalStat];
     [todayStat.widthAnchor constraintEqualToAnchor:totalStat.widthAnchor].active = YES;
 
+    // 顶部主控卡片：自动化总开关（含单轨顺序任务间隔按钮） + H5 探针抓包（严格互斥）
+    AntForestManager *initManager = [AntForestManager sharedInstance];
+    UIView *masterCard = [[UIView alloc] init];
+    masterCard.backgroundColor = [UIColor colorWithRed:0.93 green:0.97 blue:0.94 alpha:1.0];
+    masterCard.layer.cornerRadius = 18;
+    masterCard.layer.borderWidth = 1;
+    masterCard.layer.borderColor = [UIColor colorWithRed:0.78 green:0.89 blue:0.81 alpha:1.0].CGColor;
+    masterCard.translatesAutoresizingMaskIntoConstraints = NO;
+
+    UIView *globalIcon = [self iconWithName:@"power.circle.fill" size:24];
+    UILabel *globalLabel = [[UILabel alloc] init];
+    globalLabel.text = @"自动化总开关";
+    globalLabel.font = [UIFont systemFontOfSize:15.5 weight:UIFontWeightBold];
+    globalLabel.textColor = [UIColor colorWithRed:0.07 green:0.31 blue:0.18 alpha:1.0];
+    self.globalDetailLabel = [[UILabel alloc] init];
+    self.globalDetailLabel.font = [UIFont systemFontOfSize:11.5 weight:UIFontWeightMedium];
+    self.globalDetailLabel.textColor = UIColor.secondaryLabelColor;
+    self.globalDetailLabel.lineBreakMode = NSLineBreakByTruncatingTail;
+    UIStackView *globalText = [[UIStackView alloc] initWithArrangedSubviews:@[globalLabel, self.globalDetailLabel]];
+    globalText.axis = UILayoutConstraintAxisVertical;
+    globalText.spacing = 2;
+    UIStackView *globalLeading = [[UIStackView alloc] initWithArrangedSubviews:@[globalIcon, globalText]];
+    globalLeading.spacing = 10;
+    globalLeading.alignment = UIStackViewAlignmentCenter;
+
+    UIButton *taskIntervalBtn = [UIButton buttonWithType:UIButtonTypeSystem];
+    taskIntervalBtn.backgroundColor = UIColor.whiteColor;
+    taskIntervalBtn.layer.borderWidth = 1;
+    taskIntervalBtn.layer.borderColor = [UIColor colorWithRed:0.76 green:0.87 blue:0.79 alpha:1.0].CGColor;
+    taskIntervalBtn.layer.cornerRadius = 9;
+    taskIntervalBtn.titleLabel.font = [UIFont monospacedDigitSystemFontOfSize:12.5 weight:UIFontWeightSemibold];
+    [taskIntervalBtn setTitleColor:[UIColor colorWithRed:0.07 green:0.31 blue:0.18 alpha:1.0] forState:UIControlStateNormal];
+    [taskIntervalBtn addTarget:self action:@selector(showTaskIntervalSettings) forControlEvents:UIControlEventTouchUpInside];
+    [taskIntervalBtn.widthAnchor constraintEqualToConstant:72].active = YES;
+    [taskIntervalBtn.heightAnchor constraintEqualToConstant:30].active = YES;
+    self.taskIntervalButton = taskIntervalBtn;
+
+    UISwitch *globalSwitch = [[UISwitch alloc] init];
+    globalSwitch.onTintColor = [UIColor colorWithRed:0.07 green:0.45 blue:0.25 alpha:1.0];
+    globalSwitch.on = initManager.enableGlobalAutomation;
+    [globalSwitch addTarget:self action:@selector(toggleGlobalAutomation:) forControlEvents:UIControlEventValueChanged];
+    self.globalSwitch = globalSwitch;
+    UIStackView *globalControls = [[UIStackView alloc] initWithArrangedSubviews:@[taskIntervalBtn, globalSwitch]];
+    globalControls.spacing = 8;
+    globalControls.alignment = UIStackViewAlignmentCenter;
+    [globalControls setContentHuggingPriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
+    [globalControls setContentCompressionResistancePriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
+    UIStackView *globalRow = [[UIStackView alloc] initWithArrangedSubviews:@[globalLeading, globalControls]];
+    globalRow.alignment = UIStackViewAlignmentCenter;
+    globalRow.distribution = UIStackViewDistributionFill;
+    globalRow.spacing = 8;
+    globalRow.translatesAutoresizingMaskIntoConstraints = NO;
+
+    UIView *masterDivider = [[UIView alloc] init];
+    masterDivider.backgroundColor = [UIColor colorWithRed:0.82 green:0.90 blue:0.84 alpha:1.0];
+    masterDivider.translatesAutoresizingMaskIntoConstraints = NO;
+
+    UIView *probeIcon = [self iconWithName:@"antenna.radiowaves.left.and.right" size:24];
+    UILabel *probeLabel = [[UILabel alloc] init];
+    probeLabel.text = @"H5 探针抓包";
+    probeLabel.font = [UIFont systemFontOfSize:15 weight:UIFontWeightSemibold];
+    probeLabel.textColor = UIColor.labelColor;
+    self.probeDetailLabel = [[UILabel alloc] init];
+    self.probeDetailLabel.font = [UIFont systemFontOfSize:11];
+    self.probeDetailLabel.textColor = UIColor.secondaryLabelColor;
+    self.probeDetailLabel.adjustsFontSizeToFitWidth = YES;
+    self.probeDetailLabel.minimumScaleFactor = 0.8;
+    UIStackView *probeText = [[UIStackView alloc] initWithArrangedSubviews:@[probeLabel, self.probeDetailLabel]];
+    probeText.axis = UILayoutConstraintAxisVertical;
+    probeText.spacing = 2;
+    UIStackView *probeLeading = [[UIStackView alloc] initWithArrangedSubviews:@[probeIcon, probeText]];
+    probeLeading.spacing = 10;
+    probeLeading.alignment = UIStackViewAlignmentCenter;
+    UISwitch *probeSwitch = [[UISwitch alloc] init];
+    probeSwitch.onTintColor = [UIColor colorWithRed:0.15 green:0.42 blue:0.65 alpha:1.0];
+    probeSwitch.on = [initManager isProbeActive];
+    [probeSwitch addTarget:self action:@selector(toggleProbeLogging:) forControlEvents:UIControlEventValueChanged];
+    [probeSwitch setContentHuggingPriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
+    [probeSwitch setContentCompressionResistancePriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
+    self.probeSwitch = probeSwitch;
+    UIStackView *probeRow = [[UIStackView alloc] initWithArrangedSubviews:@[probeLeading, probeSwitch]];
+    probeRow.alignment = UIStackViewAlignmentCenter;
+    probeRow.distribution = UIStackViewDistributionFill;
+    probeRow.spacing = 8;
+    probeRow.translatesAutoresizingMaskIntoConstraints = NO;
+
+    [masterCard addSubview:globalRow];
+    [masterCard addSubview:masterDivider];
+    [masterCard addSubview:probeRow];
+
     UIView *autoIcon = [self iconWithName:@"bag.fill" size:24];
     UILabel *autoLabel = [[UILabel alloc] init];
     autoLabel.text = @"自动收取";
-    autoLabel.font = [UIFont systemFontOfSize:16 weight:UIFontWeightSemibold];
+    autoLabel.font = [UIFont systemFontOfSize:15.5 weight:UIFontWeightSemibold];
     autoLabel.textColor = UIColor.labelColor;
     UILabel *autoDetail = [[UILabel alloc] init];
-    autoDetail.text = @"智能扫描成熟能量并自动拾取";
-    autoDetail.font = [UIFont systemFontOfSize:12];
+    autoDetail.text = @"自动窃取好友成熟能量（不含好友浇水球）";
+    autoDetail.font = [UIFont systemFontOfSize:11.5];
     autoDetail.textColor = UIColor.secondaryLabelColor;
     autoDetail.adjustsFontSizeToFitWidth = YES;
     autoDetail.minimumScaleFactor = 0.8;
     UIStackView *autoText = [[UIStackView alloc] initWithArrangedSubviews:@[autoLabel, autoDetail]];
     autoText.axis = UILayoutConstraintAxisVertical;
-    autoText.spacing = 3;
+    autoText.spacing = 2;
     UISwitch *autoSwitch = [[UISwitch alloc] init];
-    autoSwitch.on = ((AntForestManager *)[AntForestManager sharedInstance]).enableAutoCollect;
+    autoSwitch.on = initManager.enableAutoCollect;
     [autoSwitch addTarget:self action:@selector(toggleAutoCollect:) forControlEvents:UIControlEventValueChanged];
+    self.autoSwitch = autoSwitch;
     UIStackView *autoLeading = [[UIStackView alloc] initWithArrangedSubviews:@[autoIcon, autoText]];
     autoLeading.spacing = 10;
     autoLeading.alignment = UIStackViewAlignmentCenter;
     self.statusLabel = [[UILabel alloc] init];
-    self.statusLabel.text = autoSwitch.on ? @"运行中" : @"已关闭";
-    self.statusLabel.font = [UIFont systemFontOfSize:12 weight:UIFontWeightMedium];
+    self.statusLabel.font = [UIFont systemFontOfSize:11 weight:UIFontWeightMedium];
     self.statusLabel.textColor = [UIColor secondaryLabelColor];
     UIStackView *autoTrailing = [[UIStackView alloc] initWithArrangedSubviews:@[autoSwitch, self.statusLabel]];
     autoTrailing.axis = UILayoutConstraintAxisVertical;
     autoTrailing.alignment = UIStackViewAlignmentCenter;
     autoTrailing.spacing = 2;
-    [autoTrailing.widthAnchor constraintEqualToConstant:51].active = YES;
+    [autoTrailing.widthAnchor constraintEqualToConstant:54].active = YES;
     UIStackView *autoRow = [[UIStackView alloc] initWithArrangedSubviews:@[autoLeading, autoTrailing]];
     autoRow.alignment = UIStackViewAlignmentCenter;
     autoRow.distribution = UIStackViewDistributionEqualSpacing;
@@ -2849,20 +3169,21 @@ static void portLayoutTableHeaderTip(UITableView *tableView) {
     UIView *selfIcon = [self iconWithName:@"person.fill" size:24];
     UILabel *selfLabel = [[UILabel alloc] init];
     selfLabel.text = @"收取自己能量";
-    selfLabel.font = [UIFont systemFontOfSize:16 weight:UIFontWeightSemibold];
+    selfLabel.font = [UIFont systemFontOfSize:15.5 weight:UIFontWeightSemibold];
     selfLabel.textColor = UIColor.labelColor;
     UILabel *selfDetail = [[UILabel alloc] init];
-    selfDetail.text = @"优先收取本人森林产生的成熟能量";
-    selfDetail.font = [UIFont systemFontOfSize:12];
+    selfDetail.text = @"优先收取本人森林产生的成熟能量（不含好友浇水球）";
+    selfDetail.font = [UIFont systemFontOfSize:11.5];
     selfDetail.textColor = UIColor.secondaryLabelColor;
     selfDetail.adjustsFontSizeToFitWidth = YES;
     selfDetail.minimumScaleFactor = 0.8;
     UIStackView *selfText = [[UIStackView alloc] initWithArrangedSubviews:@[selfLabel, selfDetail]];
     selfText.axis = UILayoutConstraintAxisVertical;
-    selfText.spacing = 3;
+    selfText.spacing = 2;
     UISwitch *selfSwitch = [[UISwitch alloc] init];
-    selfSwitch.on = [AntForestManager sharedInstance].enableSelfCollect;
+    selfSwitch.on = initManager.enableSelfCollect;
     [selfSwitch addTarget:self action:@selector(toggleSelfCollect:) forControlEvents:UIControlEventValueChanged];
+    self.selfSwitch = selfSwitch;
     UIStackView *selfLeading = [[UIStackView alloc] initWithArrangedSubviews:@[selfIcon, selfText]];
     selfLeading.spacing = 10; selfLeading.alignment = UIStackViewAlignmentCenter;
     UIStackView *selfRow = [[UIStackView alloc] initWithArrangedSubviews:@[selfLeading, selfSwitch]];
@@ -2871,7 +3192,7 @@ static void portLayoutTableHeaderTip(UITableView *tableView) {
     UIView *rainIcon = [self iconWithName:@"cloud.rain.fill" size:24];
     UILabel *rainLabel = [[UILabel alloc] init];
     rainLabel.text = @"自动能量雨";
-    rainLabel.font = [UIFont systemFontOfSize:16 weight:UIFontWeightSemibold];
+    rainLabel.font = [UIFont systemFontOfSize:15.5 weight:UIFontWeightSemibold];
     rainLabel.textColor = UIColor.labelColor;
     UILabel *rainDetail = [[UILabel alloc] init];
     rainDetail.text = @"首页后台满分收能量雨（设置页指定赠好友）";
@@ -2882,10 +3203,11 @@ static void portLayoutTableHeaderTip(UITableView *tableView) {
     rainText.axis = UILayoutConstraintAxisVertical;
     rainText.spacing = 2;
     UISwitch *rainSwitch = [[UISwitch alloc] init];
-    rainSwitch.on = ((AntForestManager *)[AntForestManager sharedInstance]).enableAutoRain;
+    rainSwitch.on = initManager.enableAutoRain;
     [rainSwitch addTarget:self action:@selector(toggleAutoRain:) forControlEvents:UIControlEventValueChanged];
     [rainSwitch setContentHuggingPriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
     [rainSwitch setContentCompressionResistancePriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
+    self.rainSwitch = rainSwitch;
     UIStackView *rainLeading = [[UIStackView alloc] initWithArrangedSubviews:@[rainIcon, rainText]];
     rainLeading.spacing = 10;
     rainLeading.alignment = UIStackViewAlignmentCenter;
@@ -2898,7 +3220,7 @@ static void portLayoutTableHeaderTip(UITableView *tableView) {
     UIView *loopIcon = [self iconWithName:@"clock.arrow.circlepath" size:24];
     UILabel *loopLabel = [[UILabel alloc] init];
     loopLabel.text = @"后台循环";
-    loopLabel.font = [UIFont systemFontOfSize:16 weight:UIFontWeightSemibold];
+    loopLabel.font = [UIFont systemFontOfSize:15.5 weight:UIFontWeightSemibold];
     loopLabel.textColor = UIColor.labelColor;
     UILabel *loopDetail = [[UILabel alloc] init];
     loopDetail.text = @"每隔设定分钟自动巡检收能量、照看庄园与任务";
@@ -2910,16 +3232,17 @@ static void portLayoutTableHeaderTip(UITableView *tableView) {
     loopText.spacing = 2;
     UIButton *intervalButton = [UIButton buttonWithType:UIButtonTypeSystem];
     intervalButton.layer.borderWidth = 1; intervalButton.layer.borderColor = UIColor.systemGray5Color.CGColor; intervalButton.layer.cornerRadius = 10;
-    intervalButton.titleLabel.font = [UIFont systemFontOfSize:14 weight:UIFontWeightSemibold];
+    intervalButton.titleLabel.font = [UIFont systemFontOfSize:13.5 weight:UIFontWeightSemibold];
     [intervalButton addTarget:self action:@selector(showIntervalSettings) forControlEvents:UIControlEventTouchUpInside];
     self.intervalButton = intervalButton;
     [self updateIntervalLabel];
     UISwitch *loopSwitch = [[UISwitch alloc] init];
-    loopSwitch.on = [AntForestManager sharedInstance].enableBackgroundLoop;
+    loopSwitch.on = initManager.enableBackgroundLoop;
     [loopSwitch addTarget:self action:@selector(toggleBackgroundLoop:) forControlEvents:UIControlEventValueChanged];
+    self.loopSwitch = loopSwitch;
     UIStackView *loopLeading = [[UIStackView alloc] initWithArrangedSubviews:@[loopIcon, loopText]];
     loopLeading.spacing = 10; loopLeading.alignment = UIStackViewAlignmentCenter;
-    [intervalButton.widthAnchor constraintEqualToConstant:70].active = YES;
+    [intervalButton.widthAnchor constraintEqualToConstant:68].active = YES;
     UIStackView *loopControls = [[UIStackView alloc] initWithArrangedSubviews:@[intervalButton, loopSwitch]];
     loopControls.spacing = 8; loopControls.alignment = UIStackViewAlignmentCenter;
     [loopControls setContentHuggingPriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
@@ -2938,7 +3261,7 @@ static void portLayoutTableHeaderTip(UITableView *tableView) {
 
     UIView *card = [[UIView alloc] init];
     card.backgroundColor = [UIColor whiteColor];
-    card.layer.cornerRadius = 20;
+    card.layer.cornerRadius = 18;
     card.layer.borderWidth = 1;
     card.layer.borderColor = [UIColor systemGray5Color].CGColor;
     card.translatesAutoresizingMaskIntoConstraints = NO;
@@ -2950,8 +3273,6 @@ static void portLayoutTableHeaderTip(UITableView *tableView) {
     UIButton *versionButton = [UIButton buttonWithType:UIButtonTypeSystem];
 #if ENABLE_RAIN_CANVAS_PROBE
     [versionButton setTitle:@"当前版本：v3.3.2 能量雨画布探针版 · 更新日志 ›" forState:UIControlStateNormal];
-#elif ENABLE_PROBE_LOGS
-    [versionButton setTitle:@"当前版本：v3.3.2 能量雨探针版 · 更新日志 ›" forState:UIControlStateNormal];
 #else
     [versionButton setTitle:@"当前版本：v3.3.2 正式版 · 更新日志 ›" forState:UIControlStateNormal];
 #endif
@@ -2961,11 +3282,12 @@ static void portLayoutTableHeaderTip(UITableView *tableView) {
     versionButton.translatesAutoresizingMaskIntoConstraints = NO;
 
     [self.view addSubview:titleIcon];
-    [self.view addSubview:title];
+    [self.view addSubview:titleStack];
     [self.view addSubview:settingsButton];
     [self.view addSubview:copyButton];
     [self.view addSubview:clearButton];
     [self.view addSubview:stats];
+    [self.view addSubview:masterCard];
     [self.view addSubview:card];
     [self.view addSubview:self.tableView];
     [self.view addSubview:versionButton];
@@ -2979,54 +3301,70 @@ static void portLayoutTableHeaderTip(UITableView *tableView) {
         [grabber.centerXAnchor constraintEqualToAnchor:self.view.centerXAnchor],
         [grabber.widthAnchor constraintEqualToConstant:44], [grabber.heightAnchor constraintEqualToConstant:6],
         [titleIcon.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor constant:24],
-        [titleIcon.centerYAnchor constraintEqualToAnchor:title.centerYAnchor],
+        [titleIcon.centerYAnchor constraintEqualToAnchor:titleStack.centerYAnchor],
         [titleIcon.widthAnchor constraintEqualToConstant:30], [titleIcon.heightAnchor constraintEqualToConstant:30],
-        [title.topAnchor constraintEqualToAnchor:grabber.bottomAnchor constant:12],
-        [title.leadingAnchor constraintEqualToAnchor:titleIcon.trailingAnchor constant:10],
-        [title.trailingAnchor constraintLessThanOrEqualToAnchor:settingsButton.leadingAnchor constant:-10],
+        [titleStack.topAnchor constraintEqualToAnchor:grabber.bottomAnchor constant:10],
+        [titleStack.leadingAnchor constraintEqualToAnchor:titleIcon.trailingAnchor constant:10],
+        [titleStack.trailingAnchor constraintLessThanOrEqualToAnchor:settingsButton.leadingAnchor constant:-10],
         [settingsButton.trailingAnchor constraintEqualToAnchor:copyButton.leadingAnchor constant:-8],
-        [settingsButton.centerYAnchor constraintEqualToAnchor:title.centerYAnchor],
+        [settingsButton.centerYAnchor constraintEqualToAnchor:titleStack.centerYAnchor],
         [copyButton.trailingAnchor constraintEqualToAnchor:clearButton.leadingAnchor constant:-8],
-        [copyButton.centerYAnchor constraintEqualToAnchor:title.centerYAnchor],
+        [copyButton.centerYAnchor constraintEqualToAnchor:titleStack.centerYAnchor],
         [clearButton.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor constant:-20],
-        [clearButton.centerYAnchor constraintEqualToAnchor:title.centerYAnchor],
-        [stats.topAnchor constraintEqualToAnchor:title.bottomAnchor constant:12],
+        [clearButton.centerYAnchor constraintEqualToAnchor:titleStack.centerYAnchor],
+        [stats.topAnchor constraintEqualToAnchor:titleStack.bottomAnchor constant:10],
         [stats.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor constant:24],
         [stats.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor constant:-24],
-        [card.topAnchor constraintEqualToAnchor:stats.bottomAnchor constant:12],
+
+        [masterCard.topAnchor constraintEqualToAnchor:stats.bottomAnchor constant:10],
+        [masterCard.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor constant:16],
+        [masterCard.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor constant:-16],
+        [globalRow.topAnchor constraintEqualToAnchor:masterCard.topAnchor constant:9],
+        [globalRow.leadingAnchor constraintEqualToAnchor:masterCard.leadingAnchor constant:14],
+        [globalRow.trailingAnchor constraintEqualToAnchor:masterCard.trailingAnchor constant:-14],
+        [masterDivider.topAnchor constraintEqualToAnchor:globalRow.bottomAnchor constant:8],
+        [masterDivider.leadingAnchor constraintEqualToAnchor:masterCard.leadingAnchor constant:14],
+        [masterDivider.trailingAnchor constraintEqualToAnchor:masterCard.trailingAnchor constant:-14],
+        [masterDivider.heightAnchor constraintEqualToConstant:1],
+        [probeRow.topAnchor constraintEqualToAnchor:masterDivider.bottomAnchor constant:8],
+        [probeRow.leadingAnchor constraintEqualToAnchor:masterCard.leadingAnchor constant:14],
+        [probeRow.trailingAnchor constraintEqualToAnchor:masterCard.trailingAnchor constant:-14],
+        [masterCard.bottomAnchor constraintEqualToAnchor:probeRow.bottomAnchor constant:9],
+
+        [card.topAnchor constraintEqualToAnchor:masterCard.bottomAnchor constant:10],
         [card.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor constant:16],
         [card.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor constant:-16],
         
-        [autoRow.topAnchor constraintEqualToAnchor:card.topAnchor constant:10],
-        [autoRow.leadingAnchor constraintEqualToAnchor:card.leadingAnchor constant:16],
-        [autoRow.trailingAnchor constraintEqualToAnchor:card.trailingAnchor constant:-16],
+        [autoRow.topAnchor constraintEqualToAnchor:card.topAnchor constant:8],
+        [autoRow.leadingAnchor constraintEqualToAnchor:card.leadingAnchor constant:14],
+        [autoRow.trailingAnchor constraintEqualToAnchor:card.trailingAnchor constant:-14],
         [autoLeading.trailingAnchor constraintLessThanOrEqualToAnchor:autoTrailing.leadingAnchor constant:-10],
         
-        [selfRow.topAnchor constraintEqualToAnchor:autoRow.bottomAnchor constant:10],
-        [selfRow.leadingAnchor constraintEqualToAnchor:card.leadingAnchor constant:16],
-        [selfRow.trailingAnchor constraintEqualToAnchor:card.trailingAnchor constant:-16],
+        [selfRow.topAnchor constraintEqualToAnchor:autoRow.bottomAnchor constant:8],
+        [selfRow.leadingAnchor constraintEqualToAnchor:card.leadingAnchor constant:14],
+        [selfRow.trailingAnchor constraintEqualToAnchor:card.trailingAnchor constant:-14],
         [selfLeading.trailingAnchor constraintLessThanOrEqualToAnchor:selfSwitch.leadingAnchor constant:-10],
         
-        [divider0.topAnchor constraintEqualToAnchor:selfRow.topAnchor constant:-5],
-        [divider0.leadingAnchor constraintEqualToAnchor:card.leadingAnchor constant:16], [divider0.trailingAnchor constraintEqualToAnchor:card.trailingAnchor constant:-16], [divider0.heightAnchor constraintEqualToConstant:1],
+        [divider0.topAnchor constraintEqualToAnchor:selfRow.topAnchor constant:-4],
+        [divider0.leadingAnchor constraintEqualToAnchor:card.leadingAnchor constant:14], [divider0.trailingAnchor constraintEqualToAnchor:card.trailingAnchor constant:-14], [divider0.heightAnchor constraintEqualToConstant:1],
         
-        [rainRow.topAnchor constraintEqualToAnchor:selfRow.bottomAnchor constant:10],
-        [rainRow.leadingAnchor constraintEqualToAnchor:card.leadingAnchor constant:16],
-        [rainRow.trailingAnchor constraintEqualToAnchor:card.trailingAnchor constant:-16],
+        [rainRow.topAnchor constraintEqualToAnchor:selfRow.bottomAnchor constant:8],
+        [rainRow.leadingAnchor constraintEqualToAnchor:card.leadingAnchor constant:14],
+        [rainRow.trailingAnchor constraintEqualToAnchor:card.trailingAnchor constant:-14],
         [rainLeading.trailingAnchor constraintLessThanOrEqualToAnchor:rainSwitch.leadingAnchor constant:-10],
         
-        [divider1.topAnchor constraintEqualToAnchor:rainRow.topAnchor constant:-5],
-        [divider1.leadingAnchor constraintEqualToAnchor:card.leadingAnchor constant:16], [divider1.trailingAnchor constraintEqualToAnchor:card.trailingAnchor constant:-16], [divider1.heightAnchor constraintEqualToConstant:1],
+        [divider1.topAnchor constraintEqualToAnchor:rainRow.topAnchor constant:-4],
+        [divider1.leadingAnchor constraintEqualToAnchor:card.leadingAnchor constant:14], [divider1.trailingAnchor constraintEqualToAnchor:card.trailingAnchor constant:-14], [divider1.heightAnchor constraintEqualToConstant:1],
         
-        [loopRow.topAnchor constraintEqualToAnchor:rainRow.bottomAnchor constant:10],
-        [loopRow.leadingAnchor constraintEqualToAnchor:card.leadingAnchor constant:16],
-        [loopRow.trailingAnchor constraintEqualToAnchor:card.trailingAnchor constant:-16],
+        [loopRow.topAnchor constraintEqualToAnchor:rainRow.bottomAnchor constant:8],
+        [loopRow.leadingAnchor constraintEqualToAnchor:card.leadingAnchor constant:14],
+        [loopRow.trailingAnchor constraintEqualToAnchor:card.trailingAnchor constant:-14],
         [loopLeading.trailingAnchor constraintLessThanOrEqualToAnchor:loopControls.leadingAnchor constant:-10],
         
-        [divider2.topAnchor constraintEqualToAnchor:loopRow.topAnchor constant:-5],
-        [divider2.leadingAnchor constraintEqualToAnchor:card.leadingAnchor constant:16], [divider2.trailingAnchor constraintEqualToAnchor:card.trailingAnchor constant:-16], [divider2.heightAnchor constraintEqualToConstant:1],
+        [divider2.topAnchor constraintEqualToAnchor:loopRow.topAnchor constant:-4],
+        [divider2.leadingAnchor constraintEqualToAnchor:card.leadingAnchor constant:14], [divider2.trailingAnchor constraintEqualToAnchor:card.trailingAnchor constant:-14], [divider2.heightAnchor constraintEqualToConstant:1],
         
-        [card.bottomAnchor constraintEqualToAnchor:loopRow.bottomAnchor constant:10],
+        [card.bottomAnchor constraintEqualToAnchor:loopRow.bottomAnchor constant:8],
         [self.tableView.topAnchor constraintEqualToAnchor:card.bottomAnchor constant:8],
         [self.tableView.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor constant:16],
         [self.tableView.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor constant:-16],
@@ -3036,7 +3374,89 @@ static void portLayoutTableHeaderTip(UITableView *tableView) {
         [versionButton.bottomAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.bottomAnchor constant:-2],
     ]];
     [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(onLogUpdated) name:@"LogUpdated" object:nil];
+    [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(onLogUpdated) name:@"AntForestLogUpdated" object:nil];
+    [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(syncAllControls) name:@"AntForestAccountSwitched" object:nil];
+    [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(syncAllControls) name:@"AntForestGlobalStateChanged" object:nil];
+    [self syncAllControls];
     [self refresh];
+}
+
+- (void)dealloc {
+    [[NSNotificationCenter defaultCenter] removeObserver:self];
+}
+
+- (void)syncAllControls {
+    AntForestManager *manager = [AntForestManager sharedInstance];
+    self.accountLabel.text = [NSString stringWithFormat:@"当前账号：%@", [manager maskedActiveUserDisplay]];
+    if (self.globalSwitch.on != manager.enableGlobalAutomation) {
+        [self.globalSwitch setOn:manager.enableGlobalAutomation animated:YES];
+    }
+    BOOL probeOn = [manager isProbeActive];
+    if (self.probeSwitch.on != probeOn) {
+        [self.probeSwitch setOn:probeOn animated:YES];
+    }
+    NSInteger sec = MAX(3, MIN(60, (NSInteger)lround(manager.taskIntervalSeconds ?: 8)));
+    [self.taskIntervalButton setTitle:[NSString stringWithFormat:@"间隔 %lds", (long)sec] forState:UIControlStateNormal];
+
+    if (manager.enableGlobalAutomation) {
+        if (manager.isSerialQueueRunning && manager.currentSerialTaskName.length) {
+            self.globalDetailLabel.text = [NSString stringWithFormat:@"顺序排队：%@", manager.currentSerialTaskName];
+            self.globalDetailLabel.textColor = [UIColor colorWithRed:0.07 green:0.45 blue:0.25 alpha:1.0];
+        } else {
+            self.globalDetailLabel.text = @"已开启 · 单轨顺序排队待命";
+            self.globalDetailLabel.textColor = [UIColor colorWithRed:0.07 green:0.45 blue:0.25 alpha:1.0];
+        }
+        self.probeDetailLabel.text = @"请先关闭自动化总开关后再启用探针";
+    } else {
+        self.globalDetailLabel.text = @"已关闭 · 全部自动化静默（步数模拟独立）";
+        self.globalDetailLabel.textColor = UIColor.secondaryLabelColor;
+        self.probeDetailLabel.text = probeOn ? @"抓包中 · 仅捕获手动 H5 参数与结果" : @"仅总开关关闭时可启用 · 抓包手动 H5 调用";
+    }
+
+    self.autoSwitch.on = manager.enableAutoCollect;
+    self.selfSwitch.on = manager.enableSelfCollect;
+    self.rainSwitch.on = manager.enableAutoRain;
+    self.loopSwitch.on = manager.enableBackgroundLoop;
+    if (!manager.enableGlobalAutomation) {
+        self.statusLabel.text = @"总控已关";
+        self.statusLabel.textColor = UIColor.tertiaryLabelColor;
+    } else {
+        self.statusLabel.text = manager.enableAutoCollect ? @"运行中" : @"已关闭";
+        self.statusLabel.textColor = manager.enableAutoCollect ? [UIColor colorWithRed:0.07 green:0.45 blue:0.25 alpha:1.0] : UIColor.secondaryLabelColor;
+    }
+    [self updateIntervalLabel];
+    [self refresh];
+}
+
+- (void)toggleGlobalAutomation:(UISwitch *)sender {
+    AntForestManager *manager = [AntForestManager sharedInstance];
+    [manager setGlobalAutomationEnabled:sender.on triggerImmediateScan:sender.on];
+    [self syncAllControls];
+}
+
+- (void)toggleProbeLogging:(UISwitch *)sender {
+    AntForestManager *manager = [AntForestManager sharedInstance];
+    if (sender.on && manager.enableGlobalAutomation) {
+        [sender setOn:NO animated:YES];
+        UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"无法启用 H5 探针"
+                                                                       message:@"请先关闭「自动化总开关」，再启用 H5 探针抓包，以避免脚本自动化请求污染手动操作调用数据。"
+                                                                preferredStyle:UIAlertControllerStyleAlert];
+        [alert addAction:[UIAlertAction actionWithTitle:@"知道了" style:UIAlertActionStyleDefault handler:nil]];
+        [self presentViewController:alert animated:YES completion:nil];
+        return;
+    }
+    BOOL ok = [manager setProbeLoggingEnabled:sender.on];
+    if (!ok && sender.on) {
+        [sender setOn:NO animated:YES];
+    }
+    [self syncAllControls];
+}
+
+- (void)showTaskIntervalSettings {
+    AntForestTaskIntervalPanel *settings = [[AntForestTaskIntervalPanel alloc] init];
+    settings.modalPresentationStyle = UIModalPresentationPageSheet;
+    if (@available(iOS 15.0, *)) settings.sheetPresentationController.detents = @[UISheetPresentationControllerDetent.mediumDetent];
+    [self presentViewController:settings animated:YES completion:nil];
 }
 
 - (UIView *)iconWithName:(NSString *)name size:(CGFloat)size {
@@ -3111,39 +3531,48 @@ static void portLayoutTableHeaderTip(UITableView *tableView) {
 - (void)toggleAutoCollect:(UISwitch *)sender {
     AntForestManager *manager = [AntForestManager sharedInstance];
     manager.enableAutoCollect = sender.on;
-    self.statusLabel.text = sender.on ? @"运行中" : @"已关闭";
-    [[NSUserDefaults standardUserDefaults] setBool:sender.on forKey:@"enableAutoCollect"];
+    [manager setUserBool:sender.on forKey:@"enableAutoCollect"];
     [manager recordStage:[NSString stringWithFormat:@"收取 · 自动收取已%@", sender.on ? @"开启" : @"关闭"]];
-    if (sender.on) {
-        if (manager.enableBackgroundLoop) [manager startAutoCollectTimerWithInterval:manager.collectInterval ?: 300];
-        [manager startScheduledCollectTimer];
-        if (!manager.enableBackgroundLoop && manager.jsBridge) [manager autoCollectBubbles];
-    } else {
-        [manager stopAutoCollectTimer];
-        [manager.scheduledCollectTimer invalidate];
-        manager.scheduledCollectTimer = nil;
+    if (manager.enableGlobalAutomation) {
+        if (sender.on) {
+            if (manager.enableBackgroundLoop) [manager startAutoCollectTimerWithInterval:manager.collectInterval ?: 300];
+            [manager startScheduledCollectTimer];
+            if (!manager.enableBackgroundLoop && manager.jsBridge) [manager autoCollectBubbles];
+        } else {
+            [manager stopAutoCollectTimer];
+            [manager.scheduledCollectTimer invalidate];
+            manager.scheduledCollectTimer = nil;
+        }
     }
+    [self syncAllControls];
 }
 
 - (void)toggleSelfCollect:(UISwitch *)sender {
     AntForestManager *manager = AntForestManager.sharedInstance;
     manager.enableSelfCollect = sender.on;
-    [NSUserDefaults.standardUserDefaults setBool:sender.on forKey:@"enableSelfCollect"];
+    [manager setUserBool:sender.on forKey:@"enableSelfCollect"];
     [manager recordStage:[NSString stringWithFormat:@"收取 · 收取自己能量已%@", sender.on ? @"开启" : @"关闭"]];
-    if (sender.on && manager.enableAutoCollect && manager.jsBridge && manager.myUserId.length) {
-        [manager recordStage:@"收取 · 请求本人首页（含赠能）"];
-        [manager queryMyBubbles];
+    if (manager.enableGlobalAutomation && sender.on && manager.enableAutoCollect && manager.jsBridge && manager.myUserId.length) {
+        [manager enqueuePageTaskWithId:@"self_bubbles_toggle"
+                                  name:@"本人首页能量收取"
+                           isBusyBlock:nil
+                         minObserveSec:2.0
+                            timeoutSec:15.0
+                            startBlock:^{
+                                [manager recordStage:manager.enableCollectWateringBubbles ? @"收取 · 请求本人首页（含好友浇水球）" : @"收取 · 请求本人首页（不含好友浇水球）"];
+                                [manager queryMyBubbles];
+                            }];
     }
 }
 
 - (void)toggleAutoRain:(UISwitch *)sender {
     AntForestManager *manager = [AntForestManager sharedInstance];
     manager.enableAutoRain = sender.on;
-    [[NSUserDefaults standardUserDefaults] setBool:sender.on forKey:@"enableAutoRain"];
+    [manager setUserBool:sender.on forKey:@"enableAutoRain"];
 }
 
 - (void)updateIntervalLabel {
-    NSInteger minutes = MAX(1, [NSUserDefaults.standardUserDefaults integerForKey:@"backgroundIntervalMinutes"] ?: 5);
+    NSInteger minutes = MAX(1, [AntForestManager.sharedInstance userIntegerForKey:@"backgroundIntervalMinutes" defaultValue:5]);
     [self.intervalButton setTitle:[NSString stringWithFormat:@"%ld 分钟", (long)minutes] forState:UIControlStateNormal];
 }
 
@@ -3157,16 +3586,17 @@ static void portLayoutTableHeaderTip(UITableView *tableView) {
 - (void)toggleBackgroundLoop:(UISwitch *)sender {
     AntForestManager *manager = AntForestManager.sharedInstance;
     manager.enableBackgroundLoop = sender.on;
-    [NSUserDefaults.standardUserDefaults setBool:sender.on forKey:@"enableBackgroundLoop"];
+    [manager setUserBool:sender.on forKey:@"enableBackgroundLoop"];
     [manager recordStage:[NSString stringWithFormat:@"收取 · 后台循环已%@", sender.on ? @"开启" : @"关闭"]];
-    if (sender.on && manager.enableAutoCollect) [manager startAutoCollectTimerWithInterval:manager.collectInterval ?: 300]; else [manager stopAutoCollectTimer];
+    if (manager.enableGlobalAutomation && sender.on && manager.enableAutoCollect) [manager startAutoCollectTimerWithInterval:manager.collectInterval ?: 300];
+    else [manager stopAutoCollectTimer];
 }
 
 - (void)toggleScheduledCollect:(UISwitch *)sender {
     AntForestManager *manager = AntForestManager.sharedInstance;
     manager.enableScheduledCollect = sender.on;
-    [NSUserDefaults.standardUserDefaults setBool:sender.on forKey:@"enableScheduledCollect"];
-    if (manager.enableAutoCollect) [manager startScheduledCollectTimer];
+    [manager setUserBool:sender.on forKey:@"enableScheduledCollect"];
+    if (manager.enableGlobalAutomation && manager.enableAutoCollect) [manager startScheduledCollectTimer];
 }
 
 - (void)showSettings {
@@ -3188,7 +3618,7 @@ static void portLayoutTableHeaderTip(UITableView *tableView) {
     [alert addAction:[UIAlertAction actionWithTitle:@"仅清空运行日志（保留今日/累计克数）" style:UIAlertActionStyleDefault handler:^(UIAlertAction * _Nonnull action) {
         AntForestManager *manager = [AntForestManager sharedInstance];
         [manager.logRecord removeAllObjects];
-        [[NSUserDefaults standardUserDefaults] removeObjectForKey:@"logRecord"];
+        [manager removeUserObjectForKey:@"logRecord"];
         [manager clearProbeLogs];
         [self refresh];
     }]];
@@ -3196,12 +3626,12 @@ static void portLayoutTableHeaderTip(UITableView *tableView) {
     [alert addAction:[UIAlertAction actionWithTitle:@"清空日志并重置能量统计克数" style:UIAlertActionStyleDestructive handler:^(UIAlertAction * _Nonnull action) {
         AntForestManager *manager = [AntForestManager sharedInstance];
         [manager.logRecord removeAllObjects];
-        [[NSUserDefaults standardUserDefaults] removeObjectForKey:@"logRecord"];
+        [manager removeUserObjectForKey:@"logRecord"];
         [manager clearProbeLogs];
         manager.todayCollectedEnergy = 0;
         manager.totalCollectedEnergy = 0;
-        [[NSUserDefaults standardUserDefaults] setInteger:0 forKey:@"todayCollectedEnergy"];
-        [[NSUserDefaults standardUserDefaults] setInteger:0 forKey:@"totalCollectedEnergy"];
+        [manager setUserInteger:0 forKey:@"todayCollectedEnergy"];
+        [manager setUserInteger:0 forKey:@"totalCollectedEnergy"];
         [self refresh];
     }]];
     
@@ -3224,8 +3654,8 @@ static void portLayoutTableHeaderTip(UITableView *tableView) {
     }];
     NSArray *records = [logs filteredArrayUsingPredicate:predicate];
     NSString *rewardDesc = manager.enableAutoRewardTasks ? [NSString stringWithFormat:@"开（每日 %@）", manager.rewardTaskStartTime ?: @"07:00"] : @"关";
-    NSString *header = [NSString stringWithFormat:@"AntForestPort-Ocean 收取日志（v3.3.2）\n导出时间：%@\n配置：自动收取=%@，收取自己=%@，收取节奏=%@，自动能量雨=%@，赚能量（打地鼠玩法）=%@，神奇海洋清理=%@，神奇海洋任务=%@，领奖励与森林寻宝=%@，AI摸鱼=%@，神奇物种任务=%@，芭芭农场做任务集肥料=%@，金豆夺宝=%@，蚂蚁庄园=%@，庄园雇佣小鸡=%@，新版保护地（大富翁）=%@，光盘与绿色打卡=%@，自动复活好友过期能量=%@，后台循环=%@，循环间隔=%ld 秒，定时收取=%@，打开蚂蚁森林自动浇水=%@，定时自动浇水=%@（%ld g，%lu 位好友），步数模拟=%@\n统计：今日=%ld g，累计=%ld g，日志条目=%lu\n\n",
-                      getCurrentDateTimeString(), manager.enableAutoCollect ? @"开" : @"关", manager.enableSelfCollect ? @"开" : @"关", (manager.collectSpeedMode == 2 ? @"极速" : (manager.collectSpeedMode == 1 ? @"均衡" : @"安全")), manager.enableAutoRain ? @"开" : @"关", manager.enableAutoEarn ? @"开" : @"关", manager.enableCleanOcean ? @"开" : @"关", manager.enableAutoOceanTasks ? @"开" : @"关", rewardDesc, manager.enableAutoAIFish ? @"开" : @"关", manager.enableAutoDodoTasks ? @"开" : @"关", manager.enableAutoFarmTasks ? @"开" : @"关", manager.enableAutoGoldenBean ? @"开" : @"关", manager.enableAutoManor ? @"开" : @"关", manager.enableManorHire ? @"开" : @"关", manager.enableAutoPatrolNew ? @"开" : @"关", manager.enableAutoEcoLife ? @"开" : @"关", manager.enableAutoRevive ? @"开" : @"关", manager.enableBackgroundLoop ? @"开" : @"关", (long)manager.collectInterval, manager.enableScheduledCollect ? @"开" : @"关", manager.enableWaterOnLaunch ? @"开" : @"关", manager.enableAutoWater ? @"开" : @"关", (long)manager.waterGrams, (unsigned long)manager.waterFriendIds.count, AFStepSimulator.shared.enabled ? @"开" : @"关", (long)manager.todayCollectedEnergy, (long)manager.totalCollectedEnergy, (unsigned long)records.count];
+    NSString *header = [NSString stringWithFormat:@"AntForestPort-Ocean 收取日志（v3.3.2）\n导出时间：%@\n当前账号：%@，自动化总开关=%@，任务排队间隔=%ld 秒，H5探针抓包=%@\n配置：自动收取=%@，收取自己=%@，收取好友浇水球=%@，收取节奏=%@，自动能量雨=%@，赚能量（打地鼠玩法）=%@，神奇海洋清理=%@，神奇海洋任务=%@，领奖励与森林寻宝=%@，AI摸鱼=%@，神奇物种任务=%@，芭芭农场做任务集肥料=%@，金豆夺宝=%@，蚂蚁庄园=%@，庄园雇佣小鸡=%@，新版保护地（大富翁）=%@，光盘与绿色打卡=%@，自动复活好友过期能量=%@，后台循环=%@，循环间隔=%ld 秒，定时收取=%@，打开蚂蚁森林自动浇水=%@，定时自动浇水=%@（%ld g，%lu 位好友），步数模拟=%@\n统计：今日=%ld g，累计=%ld g，日志条目=%lu\n\n",
+                      getCurrentDateTimeString(), [manager maskedActiveUserDisplay], manager.enableGlobalAutomation ? @"开" : @"关", (long)manager.taskIntervalSeconds, [manager isProbeActive] ? @"开" : @"关", manager.enableAutoCollect ? @"开" : @"关", manager.enableSelfCollect ? @"开" : @"关", manager.enableCollectWateringBubbles ? @"开" : @"关", (manager.collectSpeedMode == 2 ? @"极速" : (manager.collectSpeedMode == 1 ? @"均衡" : @"安全")), manager.enableAutoRain ? @"开" : @"关", manager.enableAutoEarn ? @"开" : @"关", manager.enableCleanOcean ? @"开" : @"关", manager.enableAutoOceanTasks ? @"开" : @"关", rewardDesc, manager.enableAutoAIFish ? @"开" : @"关", manager.enableAutoDodoTasks ? @"开" : @"关", manager.enableAutoFarmTasks ? @"开" : @"关", manager.enableAutoGoldenBean ? @"开" : @"关", manager.enableAutoManor ? @"开" : @"关", manager.enableManorHire ? @"开" : @"关", manager.enableAutoPatrolNew ? @"开" : @"关", manager.enableAutoEcoLife ? @"开" : @"关", manager.enableAutoRevive ? @"开" : @"关", manager.enableBackgroundLoop ? @"开" : @"关", (long)manager.collectInterval, manager.enableScheduledCollect ? @"开" : @"关", manager.enableWaterOnLaunch ? @"开" : @"关", manager.enableAutoWater ? @"开" : @"关", (long)manager.waterGrams, (unsigned long)manager.waterFriendIds.count, AFStepSimulator.shared.enabled ? @"开" : @"关", (long)manager.todayCollectedEnergy, (long)manager.totalCollectedEnergy, (unsigned long)records.count];
     NSMutableString *fullOutput = [NSMutableString stringWithString:header];
     if (records.count) {
         [fullOutput appendString:[records componentsJoinedByString:@"\n\n"]];
@@ -3302,7 +3732,7 @@ static void showLogPanel(UIButton *button) {
     panel.modalPresentationStyle = UIModalPresentationPageSheet;
     if (@available(iOS 16.0, *)) {
         UISheetPresentationControllerDetent *logDetent = [UISheetPresentationControllerDetent customDetentWithIdentifier:@"log" resolver:^CGFloat(id<UISheetPresentationControllerDetentResolutionContext> context) {
-            return MIN(context.maximumDetentValue * 0.88, 740);
+            return MIN(context.maximumDetentValue * 0.92, 800);
         }];
         panel.sheetPresentationController.detents = @[logDetent, [UISheetPresentationControllerDetent largeDetent]];
         panel.sheetPresentationController.selectedDetentIdentifier = @"log";
@@ -3409,6 +3839,27 @@ static void handleButtonPan(id controller, SEL _cmd, UIPanGestureRecognizer *ges
     if (gesture.state == UIGestureRecognizerStateEnded || gesture.state == UIGestureRecognizerStateCancelled) dockButton(button);
 }
 
+static void updateLeafButtonAppearance(UIButton *button) {
+    if (!button) return;
+    AntForestManager *manager = [AntForestManager sharedInstance];
+    if (manager.enableGlobalAutomation) {
+        button.backgroundColor = [UIColor colorWithRed:0.06 green:0.28 blue:0.16 alpha:0.94];
+    } else if ([manager isProbeActive]) {
+        button.backgroundColor = [UIColor colorWithRed:0.14 green:0.32 blue:0.48 alpha:0.92];
+    } else {
+        button.backgroundColor = [UIColor colorWithRed:0.32 green:0.38 blue:0.35 alpha:0.86];
+    }
+}
+
+static void refreshVisibleLeafButtonAppearance(void) {
+    for (UIWindow *win in [UIApplication sharedApplication].windows) {
+        UIButton *btn = (UIButton *)[win viewWithTag:AntForestButtonTag];
+        if ([btn isKindOfClass:UIButton.class]) {
+            updateLeafButtonAppearance(btn);
+        }
+    }
+}
+
 static void addLogButton(UIViewController *controller, BOOL reveal) {
     if (!controller.view) return;
     
@@ -3428,6 +3879,7 @@ static void addLogButton(UIViewController *controller, BOOL reveal) {
     }
     
     if (existingButton) {
+        updateLeafButtonAppearance(existingButton);
         if (reveal) {
             expandButton(existingButton);
             scheduleButtonCollapse(existingButton);
@@ -3446,7 +3898,7 @@ static void addLogButton(UIViewController *controller, BOOL reveal) {
     UIButton *button = [UIButton buttonWithType:UIButtonTypeSystem];
     button.tag = AntForestButtonTag;
     button.tintColor = UIColor.whiteColor;
-    button.backgroundColor = [UIColor colorWithRed:0.06 green:0.22 blue:0.14 alpha:0.92];
+    updateLeafButtonAppearance(button);
     button.layer.cornerRadius = 24;
     button.layer.shadowColor = UIColor.blackColor.CGColor;
     button.layer.shadowOpacity = 0.2;
@@ -3474,92 +3926,34 @@ static void addLogButton(UIViewController *controller, BOOL reveal) {
     else setButtonCollapsed(button, YES, NO);
 }
 
-static id unarchiveDataSafe(NSData *data, Class primaryClass) {
-    if (!data) return nil;
-    NSError *error = nil;
-    NSSet *classes = [NSSet setWithArray:@[NSDictionary.class, NSArray.class, NSString.class, NSNumber.class]];
-    id obj = [NSKeyedUnarchiver unarchivedObjectOfClasses:classes fromData:data error:&error];
-    if (!obj) {
-        @try {
-            obj = [NSKeyedUnarchiver unarchiveObjectWithData:data];
-        } @catch (__unused NSException *e) {}
-    }
-    return [obj isKindOfClass:primaryClass] ? obj : nil;
-}
+static void installRuntimeProbeHooksOnce(void);
 
 static void initializeManager(void) {
     AntForestManager *manager = [AntForestManager sharedInstance];
-    NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
-    NSData *bubbles = [defaults objectForKey:@"friendsBubbles"];
-    NSData *names = [defaults objectForKey:@"friendsName"];
-    NSData *logs = [defaults objectForKey:@"logRecord"];
-    NSData *ranks = [defaults objectForKey:@"cachedFriendsRank"];
-    manager.friendsBubbles = [unarchiveDataSafe(bubbles, NSDictionary.class) mutableCopy] ?: [NSMutableDictionary dictionary];
-    manager.friendsName = [unarchiveDataSafe(names, NSDictionary.class) mutableCopy] ?: [NSMutableDictionary dictionary];
-    manager.friendsRank = [unarchiveDataSafe(ranks, NSDictionary.class) mutableCopy] ?: [NSMutableDictionary dictionary];
-    manager.logRecord = [unarchiveDataSafe(logs, NSArray.class) mutableCopy] ?: [NSMutableArray array];
-    manager.totalCollectedEnergy = [defaults integerForKey:@"totalCollectedEnergy"];
-    if (manager.totalCollectedEnergy > 1000000) {
-        manager.totalCollectedEnergy = 0;
-        [defaults setInteger:0 forKey:@"totalCollectedEnergy"];
-    }
-    NSDateFormatter *formatter = [[NSDateFormatter alloc] init];
-    formatter.locale = [NSLocale localeWithLocaleIdentifier:@"en_US_POSIX"];
-    formatter.dateFormat = @"yyyy-MM-dd";
-    NSString *today = [formatter stringFromDate:NSDate.date];
-    if ([[defaults stringForKey:@"todayCollectedEnergyDate"] isEqualToString:today]) {
-        manager.todayCollectedEnergy = [defaults integerForKey:@"todayCollectedEnergy"];
-        if (manager.todayCollectedEnergy > 50000) {
-            manager.todayCollectedEnergy = 0;
-            [defaults setInteger:0 forKey:@"todayCollectedEnergy"];
-        }
-    } else {
-        manager.todayCollectedEnergy = 0;
-        [defaults setInteger:0 forKey:@"todayCollectedEnergy"];
-        [defaults setObject:today forKey:@"todayCollectedEnergyDate"];
-        [defaults synchronize];
-    }
-    manager.enableAutoCollect = [defaults boolForKey:@"enableAutoCollect"];
-    NSInteger savedSpeedMode = [defaults integerForKey:@"collectSpeedMode"];
-    manager.collectSpeedMode = (savedSpeedMode >= 0 && savedSpeedMode <= 2) ? savedSpeedMode : 0;
-    manager.enableSelfCollect = [defaults objectForKey:@"enableSelfCollect"] ? [defaults boolForKey:@"enableSelfCollect"] : YES;
-    manager.enableAutoRain = [defaults objectForKey:@"enableAutoRain"] ? [defaults boolForKey:@"enableAutoRain"] : manager.enableAutoCollect;
-    manager.enableAutoEarn = [defaults objectForKey:@"enableAutoEarn"] ? [defaults boolForKey:@"enableAutoEarn"] : YES;
-    manager.enableAutoRevive = [defaults objectForKey:@"enableAutoRevive"] ? [defaults boolForKey:@"enableAutoRevive"] : YES;
-    manager.enableCleanOcean = [defaults objectForKey:@"enableCleanOcean"] ? [defaults boolForKey:@"enableCleanOcean"] : YES;
-    manager.enableAutoOceanTasks = [defaults objectForKey:@"enableAutoOceanTasks"] ? [defaults boolForKey:@"enableAutoOceanTasks"] : YES;
-    manager.enableAutoRewardTasks = [defaults objectForKey:@"enableAutoRewardTasks"] ? [defaults boolForKey:@"enableAutoRewardTasks"] : YES;
-    manager.rewardTaskStartTime = [defaults stringForKey:@"rewardTaskStartTime"] ?: @"07:00";
-    manager.enableAutoAIFish = [defaults objectForKey:@"enableAutoAIFish"] ? [defaults boolForKey:@"enableAutoAIFish"] : YES;
-    manager.enableAutoDodoTasks = [defaults objectForKey:@"enableAutoDodoTasks"] ? [defaults boolForKey:@"enableAutoDodoTasks"] : YES;
-    manager.enableAutoFarmTasks = [defaults objectForKey:@"enableAutoFarmTasks"] ? [defaults boolForKey:@"enableAutoFarmTasks"] : YES;
-    manager.enableAutoGoldenBean = [defaults objectForKey:@"enableAutoGoldenBean"] ? [defaults boolForKey:@"enableAutoGoldenBean"] : YES;
-    manager.enableAutoManor = [defaults objectForKey:@"enableAutoManor"] ? [defaults boolForKey:@"enableAutoManor"] : YES;
-    manager.enableAutoPatrol = NO;
-    manager.enableAutoPatrolNew = [defaults objectForKey:@"enableAutoPatrolNew"] ? [defaults boolForKey:@"enableAutoPatrolNew"] : YES;
-    manager.enableAutoEcoLife = [defaults objectForKey:@"enableAutoEcoLife"] ? [defaults boolForKey:@"enableAutoEcoLife"] : YES;
-    manager.enableBackgroundLoop = [defaults objectForKey:@"enableBackgroundLoop"] ? [defaults boolForKey:@"enableBackgroundLoop"] : YES;
-    manager.enableScheduledCollect = [defaults boolForKey:@"enableScheduledCollect"];
-    manager.scheduledTimes = [defaults arrayForKey:@"scheduledCollectTimes"] ?: @[];
-    manager.enableAutoWater = [defaults boolForKey:@"enableAutoWater"];
-    manager.enableWaterOnLaunch = [defaults boolForKey:@"enableWaterOnLaunch"];
-    manager.waterReminderEnabled = [defaults objectForKey:@"waterReminderEnabled"] ? [defaults boolForKey:@"waterReminderEnabled"] : YES;
-    NSInteger waterEnergyId = [defaults integerForKey:@"waterEnergyId"];
-    manager.waterEnergyId = (waterEnergyId >= 39 && waterEnergyId <= 42) ? waterEnergyId : 39;
-    manager.waterFriendIds = [defaults arrayForKey:@"waterFriendIds"] ?: @[];
-    manager.energyRainGrantFriends = [defaults arrayForKey:@"energyRainGrantFriends"] ?: @[];
-    manager.enableManorHire = [defaults objectForKey:@"enableManorHire"] ? [defaults boolForKey:@"enableManorHire"] : NO;
-    manager.manorHireFriendIds = [defaults arrayForKey:@"manorHireFriendIds"] ?: @[];
-    manager.waterScheduledTimes = [defaults arrayForKey:@"waterScheduledTimes"] ?: @[];
-    manager.collectInterval = MAX(1, [defaults integerForKey:@"backgroundIntervalMinutes"] ?: 5) * 60;
     manager.bridgeProbeHandler = ^{
         probeAndRestoreForestBridge();
     };
+    manager.probeActivationHandler = ^{
+        installRuntimeProbeHooksOnce();
+    };
+    NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
+    NSString *initialUid = nil;
+    // 仅在已完成老版本强制迁移后，才恢复上次活跃账号档案；老版本升级首次启动先走 default 静默态，待首个匹配账号出现时强制迁移旧数据
+    if ([defaults boolForKey:@"af_legacy_migrated_v1"]) {
+        NSString *lastUid = [defaults stringForKey:@"af_lastActiveUserId"];
+        if ([lastUid isKindOfClass:NSString.class] && lastUid.length > 0 && ![lastUid isEqualToString:@"default"]) {
+            initialUid = lastUid;
+        }
+    }
+    [manager loadProfileForUserId:initialUid];
     probeAndRestoreForestBridge();
-    [manager recordStage:[NSString stringWithFormat:@"诊断 · 初始化：自动=%d，循环=%d", manager.enableAutoCollect, manager.enableBackgroundLoop]];
-    if (manager.enableAutoCollect && manager.enableBackgroundLoop) [manager startAutoCollectTimerWithInterval:manager.collectInterval];
-    if (manager.enableAutoCollect) [manager startScheduledCollectTimer];
-    if (manager.enableAutoWater) [manager startScheduledWaterTimer];
+    [manager recordStage:[NSString stringWithFormat:@"诊断 · 初始化：账号=%@，总开关=%d，任务间隔=%lds，探针=%d，自动=%d，循环=%d",
+                          [manager maskedActiveUserDisplay],
+                          manager.enableGlobalAutomation,
+                          (long)manager.taskIntervalSeconds,
+                          [manager isProbeActive],
+                          manager.enableAutoCollect,
+                          manager.enableBackgroundLoop]];
 }
 
 static BOOL isSilentTransitTaskURL(NSURL *url) {
@@ -3617,87 +4011,105 @@ static void portViewDidAppear(id self, SEL _cmd, BOOL animated) {
     }
 
     AntForestManager *manager = [AntForestManager sharedInstance];
-#if ENABLE_PROBE_LOGS
-    @try {
-        NSMutableArray *meta = [NSMutableArray array];
-        for (NSString *sel in @[@"appId", @"appID", @"currentAppId", @"appName", @"title", @"defaultTitle"]) {
-            SEL s = NSSelectorFromString(sel);
-            if ([self respondsToSelector:s]) {
-                id val = ((id (*)(id, SEL))objc_msgSend)(self, s);
-                if (val) [meta addObject:[NSString stringWithFormat:@"%@=%@", sel, val]];
-            }
-        }
-        BOOL rainHit = isEnergyRain(url, self);
-        id wv = [self respondsToSelector:@selector(webView)] ? ((id (*)(id, SEL))objc_msgSend)(self, @selector(webView)) : findWebViewInController(self);
-        NSString *vcLog = [NSString stringWithFormat:@"[VC-APPEAR] cls=%@ isRain=%d autoRain=%d wv=%@ url=%@ meta={%@}",
-                           NSStringFromClass([self class]), rainHit, manager.enableAutoRain,
-                           wv ? NSStringFromClass([wv class]) : @"nil",
-                           url.absoluteString ?: @"nil",
-                           [meta componentsJoinedByString:@", "]];
-        [manager recordProbeLog:vcLog];
-        [manager recordStage:[NSString stringWithFormat:@"🌧 探针·页面出现(%@) isRain=%d", NSStringFromClass([self class]), rainHit]];
-        if (wv && !rainHit) {
-            SEL evalSel = NSSelectorFromString(@"evaluateJavaScript:completionHandler:");
-            if ([wv respondsToSelector:evalSel]) {
-                static const void *afJsRpcProbeKey = &afJsRpcProbeKey;
-                if (!objc_getAssociatedObject(wv, afJsRpcProbeKey)) {
-                    objc_setAssociatedObject(wv, afJsRpcProbeKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-                    NSString *hookJs = @"(()=>{"
-                        "if(window.__afRpcHooked)return 'already';"
-                        "const install=()=>{"
-                            "if(!window.AlipayJSBridge||typeof AlipayJSBridge.call!=='function'||AlipayJSBridge.call.__afH)return false;"
-                            "window.__afRpcReqs=window.__afRpcReqs||[];"
-                            "const orig=AlipayJSBridge.call;"
-                            "const wrapped=function(name,data,cb){"
-                                "try{"
-                                    "const n=String(name||'');"
-                                    "if(n==='rpc'||n==='mtop'||n==='sendMtop'||n==='startApp'){"
-                                        "const op=(data&&(data.operationType||data.api||data.appId))||'';"
-                                        "const s=JSON.stringify({api:n,op:op,req:data&&data.requestData?data.requestData:data});"
-                                        "window.__afRpcReqs.push(s.slice(0,1200));"
-                                        "if(window.__afRpcReqs.length>40)window.__afRpcReqs.shift();"
-                                    "}"
-                                "}catch(_){}"
-                                "return orig.apply(this,arguments);"
-                            "};"
-                            "wrapped.__afH=1;AlipayJSBridge.call=wrapped;window.__afRpcHooked=1;return true;"
-                        "};"
-                        "if(!install()){const t=setInterval(()=>{if(install())clearInterval(t);},300);setTimeout(()=>clearInterval(t),15000);}"
-                        "return 'ok';"
-                    "})()";
-                    ((void (*)(id, SEL, NSString *, void (^)(id, NSError *)))objc_msgSend)(wv, evalSel, hookJs, nil);
-                    __weak id weakWV = wv;
-                    [NSTimer scheduledTimerWithTimeInterval:2.0 repeats:YES block:^(NSTimer * _Nonnull timer) {
-                        id strongWV = weakWV;
-                        if (!strongWV) { [timer invalidate]; return; }
-                        NSString *flushJs = @"(()=>{if(!window.__afRpcReqs||!window.__afRpcReqs.length)return '';const a=window.__afRpcReqs.splice(0,20);return JSON.stringify(a);})()";
-                        ((void (*)(id, SEL, NSString *, void (^)(id, NSError *)))objc_msgSend)(strongWV, evalSel, flushJs, ^(id res, NSError *err) {
-                            if (![res isKindOfClass:NSString.class] || ![(NSString *)res length]) return;
-                            NSData *d = [(NSString *)res dataUsingEncoding:NSUTF8StringEncoding];
-                            NSArray *arr = d ? [NSJSONSerialization JSONObjectWithData:d options:0 error:nil] : nil;
-                            if (![arr isKindOfClass:NSArray.class]) return;
-                            for (NSString *item in arr) {
-                                if (![item isKindOfClass:NSString.class]) continue;
-                                if ([item containsString:@"remoteLog"] || [item containsString:@"spm"] || [item containsString:@"h5Performance"]) continue;
-                                [manager recordProbeLog:[NSString stringWithFormat:@"[JS-RPC] %@", item]];
-                                [manager recordStage:[NSString stringWithFormat:@"🎯 探针·JS真实RPC：\n%@", item.length > 600 ? [item substringToIndex:600] : item]];
-                            }
-                        });
-                    }];
+    if ([manager isProbeActive]) {
+        @try {
+            NSMutableArray *meta = [NSMutableArray array];
+            for (NSString *sel in @[@"appId", @"appID", @"currentAppId", @"appName", @"title", @"defaultTitle"]) {
+                SEL s = NSSelectorFromString(sel);
+                if ([self respondsToSelector:s]) {
+                    id val = ((id (*)(id, SEL))objc_msgSend)(self, s);
+                    if (val) [meta addObject:[NSString stringWithFormat:@"%@=%@", sel, val]];
                 }
             }
-        }
-    } @catch (NSException *e) {}
-#endif
+            BOOL rainHit = isEnergyRain(url, self);
+            id wv = [self respondsToSelector:@selector(webView)] ? ((id (*)(id, SEL))objc_msgSend)(self, @selector(webView)) : findWebViewInController(self);
+            NSString *vcLog = [NSString stringWithFormat:@"[VC-APPEAR] cls=%@ isRain=%d url=%@ meta={%@}",
+                               NSStringFromClass([self class]), rainHit,
+                               url.absoluteString ?: @"nil",
+                               [meta componentsJoinedByString:@", "]];
+            [manager recordProbeLog:vcLog];
+            if (wv && !rainHit) {
+                SEL evalSel = NSSelectorFromString(@"evaluateJavaScript:completionHandler:");
+                if ([wv respondsToSelector:evalSel]) {
+                    static const void *afJsRpcProbeKey = &afJsRpcProbeKey;
+                    if (!objc_getAssociatedObject(wv, afJsRpcProbeKey)) {
+                        objc_setAssociatedObject(wv, afJsRpcProbeKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                        NSString *hookJs = @"(()=>{"
+                            "if(window.__afRpcHooked)return 'already';"
+                            "const install=()=>{"
+                                "if(!window.AlipayJSBridge||typeof AlipayJSBridge.call!=='function'||AlipayJSBridge.call.__afH)return false;"
+                                "window.__afRpcReqs=window.__afRpcReqs||[];"
+                                "const orig=AlipayJSBridge.call;"
+                                "const wrapped=function(name,data,cb){"
+                                    "const n=String(name||'');"
+                                    "const hit=(n==='rpc'||n==='mtop'||n==='sendMtop'||n==='startApp'||n==='pushWindow');"
+                                    "let op='';"
+                                    "if(hit){"
+                                        "try{"
+                                            "op=(data&&(data.operationType||data.api||data.appId||data.url))||'';"
+                                            "const s=JSON.stringify({dir:'REQ',api:n,op:op,req:data&&data.requestData?data.requestData:data});"
+                                            "window.__afRpcReqs.push(s.slice(0,1600));"
+                                            "if(window.__afRpcReqs.length>60)window.__afRpcReqs.shift();"
+                                        "}catch(_){}"
+                                    "}"
+                                    "if(hit&&typeof cb==='function'){"
+                                        "const origCb=cb;"
+                                        "const wrappedCb=function(res){"
+                                            "try{"
+                                                "const rs=JSON.stringify({dir:'RES',api:n,op:op,res:res});"
+                                                "window.__afRpcReqs.push(rs.slice(0,2000));"
+                                                "if(window.__afRpcReqs.length>60)window.__afRpcReqs.shift();"
+                                            "}catch(_){}"
+                                            "return origCb.apply(this,arguments);"
+                                        "};"
+                                        "return orig.call(this,name,data,wrappedCb);"
+                                    "}"
+                                    "return orig.apply(this,arguments);"
+                                "};"
+                                "wrapped.__afH=1;AlipayJSBridge.call=wrapped;window.__afRpcHooked=1;return true;"
+                            "};"
+                            "if(!install()){const t=setInterval(()=>{if(install())clearInterval(t);},300);setTimeout(()=>clearInterval(t),15000);}"
+                            "return 'ok';"
+                        "})()";
+                        ((void (*)(id, SEL, NSString *, void (^)(id, NSError *)))objc_msgSend)(wv, evalSel, hookJs, nil);
+                        __weak id weakWV = wv;
+                        [NSTimer scheduledTimerWithTimeInterval:2.0 repeats:YES block:^(NSTimer * _Nonnull timer) {
+                            id strongWV = weakWV;
+                            if (!strongWV) { [timer invalidate]; return; }
+                            if (![manager isProbeActive]) return;
+                            NSString *flushJs = @"(()=>{if(!window.__afRpcReqs||!window.__afRpcReqs.length)return '';const a=window.__afRpcReqs.splice(0,25);return JSON.stringify(a);})()";
+                            ((void (*)(id, SEL, NSString *, void (^)(id, NSError *)))objc_msgSend)(strongWV, evalSel, flushJs, ^(id res, NSError *err) {
+                                if (![manager isProbeActive]) return;
+                                if (![res isKindOfClass:NSString.class] || ![(NSString *)res length]) return;
+                                NSData *d = [(NSString *)res dataUsingEncoding:NSUTF8StringEncoding];
+                                NSArray *arr = d ? [NSJSONSerialization JSONObjectWithData:d options:0 error:nil] : nil;
+                                if (![arr isKindOfClass:NSArray.class]) return;
+                                for (NSString *item in arr) {
+                                    if (![item isKindOfClass:NSString.class]) continue;
+                                    if ([item containsString:@"remoteLog"] || [item containsString:@"spm"] || [item containsString:@"h5Performance"]) continue;
+                                    [manager recordProbeLog:[NSString stringWithFormat:@"[JS-H5] %@", item]];
+                                }
+                            });
+                        }];
+                    }
+                }
+            }
+        } @catch (NSException *e) {}
+    }
     
     // 第一优先级：能量雨快速判定并彻底返回，绝不执行任何森林首页、巡护、寻宝逻辑
     if (isEnergyRain(url, self)) {
-        if (manager.enableAutoRain) {
+        if (manager.enableGlobalAutomation && manager.enableAutoRain) {
+            NSUInteger epoch = manager.accountEpoch;
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(800 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
-                installEnergyRainCollector(self);
+                if (manager.enableGlobalAutomation && manager.enableAutoRain && manager.accountEpoch == epoch) {
+                    installEnergyRainCollector(self);
+                }
             });
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2500 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
-                installEnergyRainCollector(self);
+                if (manager.enableGlobalAutomation && manager.enableAutoRain && manager.accountEpoch == epoch) {
+                    installEnergyRainCollector(self);
+                }
             });
         }
         addLogButton(self, NO);
@@ -3725,69 +4137,84 @@ static void portViewDidAppear(id self, SEL _cmd, BOOL animated) {
     }
     BOOL revealLeaf = isSelfHome && shouldRevealLeafOnNextForestAppearance;
     if (revealLeaf) shouldRevealLeafOnNextForestAppearance = NO;
-    if (isSelfHome && (manager.enableWaterOnLaunch || manager.enableAutoCollect)) {
+    // 总是绑定森林首页 Bridge（即使总开关关闭也不发任务，仅提前就绪桥接，方便用户手动开总开关后立即启动）
+    if (isSelfHome) {
         startForestHomeWhenBridgeReady(self);
-    } else if (forestHome && !isSelfHome) {
+    } else if (forestHome && !isSelfHome && manager.enableGlobalAutomation) {
         // 在好友森林页面：严禁运行首页动物收集脉冲，自动扫描并关闭“河姆渡福猪”等动物引导弹窗
+        NSUInteger epoch = manager.accountEpoch;
         NSArray<NSNumber *> *delays = @[@200, @600, @1200, @2000, @3200];
         for (NSNumber *d in delays) {
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)([d integerValue] * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
-                dismissFriendAnimalPopup(self);
+                if (manager.enableGlobalAutomation && manager.accountEpoch == epoch) {
+                    dismissFriendAnimalPopup(self);
+                }
             });
         }
     }
-    if (isPatrolURL(url, self) && manager.enableAutoPatrolNew) {
-        manager.monopolyDrawerOpened = NO;
+    if (isPatrolURL(url, self)) {
         id bridge = rewardBridgeFromController(self) ?: forestBridgeFromController(self);
         if (bridge && [bridge respondsToSelector:@selector(_doFlushMessageQueue:url:)]) {
             manager.monopolyBridge = bridge;
             manager.monopolyH5Url = url.absoluteString;
             [manager recordStage:@"新版保护地：进入保护地界面，已绑定 Bridge"];
         }
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(300 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
-            [manager queryMonopolyTaskListWithForce:YES];
-            if (!manager.monopolyDrawerOpened) {
-                [manager openMonopolyTaskPanelOnWebView];
-            }
-        });
-        NSArray<NSNumber *> *delays = @[@800, @1500, @2500, @4000, @6000];
-        for (NSNumber *d in delays) {
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)([d integerValue] * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
-                NSURL *cur = urlFromController(self);
-                if (isPatrolURL(cur, self)) {
-                    id b = rewardBridgeFromController(self) ?: forestBridgeFromController(self);
-                    if (b && [b respondsToSelector:@selector(_doFlushMessageQueue:url:)]) {
-                        if (manager.monopolyBridge != b) {
+        if (manager.enableGlobalAutomation && manager.enableAutoPatrolNew) {
+            manager.monopolyDrawerOpened = NO;
+            NSUInteger epoch = manager.accountEpoch;
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(400 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
+                if (!manager.enableGlobalAutomation || !manager.enableAutoPatrolNew || manager.accountEpoch != epoch) return;
+                [manager enqueuePageTaskWithId:@"page_monopoly_appear"
+                                          name:@"新版保护地·页面任务"
+                                   isBusyBlock:nil
+                                 minObserveSec:2.5
+                                    timeoutSec:45.0
+                                    startBlock:^{
+                                        [manager queryMonopolyTaskListWithForce:YES];
+                                        if (!manager.monopolyDrawerOpened) {
+                                            [manager openMonopolyTaskPanelOnWebView];
+                                        }
+                                        installPatrolAutoPilot(self);
+                                    }];
+            });
+            NSArray<NSNumber *> *delays = @[@1500, @4000];
+            for (NSNumber *d in delays) {
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)([d integerValue] * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
+                    if (!manager.enableGlobalAutomation || !manager.enableAutoPatrolNew || manager.accountEpoch != epoch) return;
+                    NSURL *cur = urlFromController(self);
+                    if (isPatrolURL(cur, self)) {
+                        id b = rewardBridgeFromController(self) ?: forestBridgeFromController(self);
+                        if (b && [b respondsToSelector:@selector(_doFlushMessageQueue:url:)] && manager.monopolyBridge != b) {
                             manager.monopolyBridge = b;
                             manager.monopolyH5Url = cur.absoluteString ?: url.absoluteString;
                             [manager recordStage:@"新版保护地：轮询中成功就绪并绑定 Bridge"];
                         }
+                        installPatrolAutoPilot(self);
                     }
-                    [manager queryMonopolyTaskListWithForce:YES];
-                    if (!manager.monopolyDrawerOpened) {
-                        [manager openMonopolyTaskPanelOnWebView];
-                    }
-                    installPatrolAutoPilot(self);
-                }
-            });
+                });
+            }
         }
     }
-    if (earnEnergy && manager.enableAutoEarn) {
+    if (earnEnergy && manager.enableGlobalAutomation && manager.enableAutoEarn) {
+        NSUInteger epoch = manager.accountEpoch;
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-            installEarnEnergyCollector(self);
+            if (manager.enableGlobalAutomation && manager.enableAutoEarn && manager.accountEpoch == epoch) {
+                installEarnEnergyCollector(self);
+            }
         });
     }
-    if (isLotteryURL(url) && manager.enableAutoRewardTasks) {
+    if (isLotteryURL(url)) {
         id bridge = rewardBridgeFromController(self) ?: forestBridgeFromController(self);
         if (bridge && [bridge respondsToSelector:@selector(_doFlushMessageQueue:url:)]) {
             manager.lotteryBridge = bridge;
             manager.lotteryH5Url = url.absoluteString;
         }
-        NSLog(@"[AntForestPort] 🎰 进入森林寻宝，已就绪 Bridge: %@", bridge);
-        [manager recordStage:@"森林寻宝：进入寻宝界面，已就绪 Bridge，开始拉取寻宝任务与抽奖机会..."];
-        NSArray<NSNumber *> *delays = @[@400, @1200, @2500];
-        for (NSNumber *d in delays) {
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)([d integerValue] * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
+        if (manager.enableGlobalAutomation && manager.enableAutoRewardTasks) {
+            NSLog(@"[AntForestPort] 🎰 进入森林寻宝，已就绪 Bridge: %@", bridge);
+            [manager recordStage:@"森林寻宝：进入寻宝界面，已就绪 Bridge，加入单轨顺序队列..."];
+            NSUInteger epoch = manager.accountEpoch;
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(500 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
+                if (!manager.enableGlobalAutomation || !manager.enableAutoRewardTasks || manager.accountEpoch != epoch) return;
                 NSURL *cur = urlFromController(self);
                 if (isLotteryURL(cur)) {
                     id b = rewardBridgeFromController(self) ?: forestBridgeFromController(self);
@@ -3795,22 +4222,37 @@ static void portViewDidAppear(id self, SEL _cmd, BOOL animated) {
                         manager.lotteryBridge = b;
                         manager.lotteryH5Url = cur.absoluteString;
                     }
-                    [manager queryLotteryTaskListWithForce:YES];
+                    [manager enqueuePageTaskWithId:@"page_lottery_appear"
+                                              name:@"森林寻宝·页面任务"
+                                       isBusyBlock:nil
+                                     minObserveSec:2.0
+                                        timeoutSec:45.0
+                                        startBlock:^{
+                                            [manager queryLotteryTaskListWithForce:YES];
+                                        }];
                 }
             });
         }
     }
-    if (isRewardTaskURL(url) && manager.enableAutoRewardTasks) {
+    if (isRewardTaskURL(url)) {
         id bridge = rewardBridgeFromController(self) ?: forestBridgeFromController(self);
         if (bridge && [bridge respondsToSelector:@selector(_doFlushMessageQueue:url:)]) {
             manager.rewardTaskBridge = bridge;
         }
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(400 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
-            [manager queryVitalityTaskListWithForce:YES];
-        });
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1200 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
-            [manager queryVitalityTaskListWithForce:YES];
-        });
+        if (manager.enableGlobalAutomation && manager.enableAutoRewardTasks) {
+            NSUInteger epoch = manager.accountEpoch;
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(500 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
+                if (!manager.enableGlobalAutomation || !manager.enableAutoRewardTasks || manager.accountEpoch != epoch) return;
+                [manager enqueuePageTaskWithId:@"page_reward_appear"
+                                          name:@"领奖励页面·活力任务"
+                                   isBusyBlock:nil
+                                 minObserveSec:2.5
+                                    timeoutSec:60.0
+                                    startBlock:^{
+                                        [manager queryVitalityTaskListWithForce:YES];
+                                    }];
+            });
+        }
     }
     if (isOceanURL(url)) {
         id bridge = rewardBridgeFromController(self) ?: forestBridgeFromController(self);
@@ -3818,16 +4260,42 @@ static void portViewDidAppear(id self, SEL _cmd, BOOL animated) {
             manager.oceanBridge = bridge;
             manager.oceanH5Url = url.absoluteString;
         }
-        if (manager.enableAutoOceanTasks) {
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(600 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
-                [manager queryOceanTaskListWithForce:YES];
-            });
-        }
-        if (manager.enableCleanOcean) {
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(800 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
-                [manager cleanMyOceanThoroughly];
-                [manager queryOceanFriendList];
-            });
+        if (manager.enableGlobalAutomation) {
+            NSUInteger epoch = manager.accountEpoch;
+            if (manager.enableAutoOceanTasks) {
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(600 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
+                    if (!manager.enableGlobalAutomation || !manager.enableAutoOceanTasks || manager.accountEpoch != epoch) return;
+                    [manager enqueuePageTaskWithId:@"page_ocean_tasks"
+                                              name:@"神奇海洋页面·任务列表"
+                                       isBusyBlock:nil
+                                     minObserveSec:2.5
+                                        timeoutSec:50.0
+                                        startBlock:^{
+                                            [manager queryOceanTaskListWithForce:YES];
+                                        }];
+                });
+            }
+            if (manager.enableCleanOcean) {
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(800 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
+                    if (!manager.enableGlobalAutomation || !manager.enableCleanOcean || manager.accountEpoch != epoch) return;
+                    [manager enqueuePageTaskWithId:@"page_ocean_self"
+                                              name:@"神奇海洋页面·自清海域"
+                                       isBusyBlock:nil
+                                     minObserveSec:2.0
+                                        timeoutSec:20.0
+                                        startBlock:^{
+                                            [manager cleanMyOceanThoroughly];
+                                        }];
+                    [manager enqueuePageTaskWithId:@"page_ocean_friends"
+                                              name:@"神奇海洋页面·好友清理"
+                                       isBusyBlock:nil
+                                     minObserveSec:2.5
+                                        timeoutSec:60.0
+                                        startBlock:^{
+                                            [manager queryOceanFriendList];
+                                        }];
+                });
+            }
         }
     }
     if (isAIFishURL(url)) {
@@ -3836,9 +4304,18 @@ static void portViewDidAppear(id self, SEL _cmd, BOOL animated) {
             manager.aiFishBridge = bridge;
             manager.aiFishH5Url = url.absoluteString;
         }
-        if (manager.enableAutoAIFish) {
+        if (manager.enableGlobalAutomation && manager.enableAutoAIFish) {
+            NSUInteger epoch = manager.accountEpoch;
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(600 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
-                [manager queryAIFishTaskListWithForce:YES];
+                if (!manager.enableGlobalAutomation || !manager.enableAutoAIFish || manager.accountEpoch != epoch) return;
+                [manager enqueuePageTaskWithId:@"page_aifish_appear"
+                                          name:@"AI摸鱼页面·任务"
+                                   isBusyBlock:nil
+                                 minObserveSec:2.5
+                                    timeoutSec:45.0
+                                    startBlock:^{
+                                        [manager queryAIFishTaskListWithForce:YES];
+                                    }];
             });
         }
     }
@@ -3848,15 +4325,24 @@ static void portViewDidAppear(id self, SEL _cmd, BOOL animated) {
             manager.dodoBridge = bridge;
             manager.dodoH5Url = url.absoluteString;
         }
-        if (manager.enableAutoDodoTasks) {
+        if (manager.enableGlobalAutomation && manager.enableAutoDodoTasks) {
             static NSTimeInterval sLastDodoEntryLogAt = 0;
             NSTimeInterval nowDodoEntry = [[NSDate date] timeIntervalSince1970];
             if (nowDodoEntry - sLastDodoEntryLogAt >= 15.0) {
                 sLastDodoEntryLogAt = nowDodoEntry;
-                [manager recordStage:@"神奇物种：进入神奇物种，已就绪 Bridge，开始拉取与调度物种任务..."];
+                [manager recordStage:@"神奇物种：进入神奇物种，已就绪 Bridge，加入单轨顺序队列..."];
             }
+            NSUInteger epoch = manager.accountEpoch;
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(800 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
-                [manager queryDodoTaskListWithForce:YES];
+                if (!manager.enableGlobalAutomation || !manager.enableAutoDodoTasks || manager.accountEpoch != epoch) return;
+                [manager enqueuePageTaskWithId:@"page_dodo_appear"
+                                          name:@"神奇物种页面·任务"
+                                   isBusyBlock:nil
+                                 minObserveSec:2.5
+                                    timeoutSec:45.0
+                                    startBlock:^{
+                                        [manager queryDodoTaskListWithForce:YES];
+                                    }];
             });
         }
     }
@@ -3866,15 +4352,24 @@ static void portViewDidAppear(id self, SEL _cmd, BOOL animated) {
             manager.goldenBeanBridge = bridge;
             manager.goldenBeanH5Url = url.absoluteString;
         }
-        if (manager.enableAutoGoldenBean) {
+        if (manager.enableGlobalAutomation && manager.enableAutoGoldenBean) {
             static NSTimeInterval sLastGbEntryLogAt = 0;
             NSTimeInterval nowGbEntry = [[NSDate date] timeIntervalSince1970];
             if (nowGbEntry - sLastGbEntryLogAt >= 15.0) {
                 sLastGbEntryLogAt = nowGbEntry;
-                [manager recordStage:@"金豆夺宝：进入金豆夺宝，已就绪 Bridge，开始自动攒豆与挖矿..."];
+                [manager recordStage:@"金豆夺宝：进入金豆夺宝，已就绪 Bridge，加入单轨顺序队列..."];
             }
+            NSUInteger epoch = manager.accountEpoch;
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(800 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
-                [manager runGoldenBeanAutomationWithForce:YES];
+                if (!manager.enableGlobalAutomation || !manager.enableAutoGoldenBean || manager.accountEpoch != epoch) return;
+                [manager enqueuePageTaskWithId:@"page_goldenbean_appear"
+                                          name:@"金豆夺宝页面·自动攒豆"
+                                   isBusyBlock:nil
+                                 minObserveSec:2.5
+                                    timeoutSec:55.0
+                                    startBlock:^{
+                                        [manager runGoldenBeanAutomationWithForce:YES];
+                                    }];
             });
         }
     }
@@ -3884,33 +4379,56 @@ static void portViewDidAppear(id self, SEL _cmd, BOOL animated) {
             manager.farmBridge = bridge;
             manager.farmH5Url = url.absoluteString;
         }
-        if (manager.enableAutoFarmTasks) {
+        if (manager.enableGlobalAutomation && manager.enableAutoFarmTasks) {
             NSLog(@"[AntForestPort] 🌾 进入芭芭农场，已就绪 Bridge: %@", bridge);
-            [manager recordStage:@"芭芭农场：进入农场，已就绪 Bridge，开始监听与调度任务/肥料..."];
+            [manager recordStage:@"芭芭农场：进入农场，已就绪 Bridge，加入单轨顺序队列..."];
+            NSUInteger epoch = manager.accountEpoch;
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(800 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
-                [manager queryFarmTaskListWithForce:YES];
-                [manager openFarmTaskPanelOnWebView];
-                [manager claimAllVisibleFarmRewardsOnWebView];
+                if (!manager.enableGlobalAutomation || !manager.enableAutoFarmTasks || manager.accountEpoch != epoch) return;
+                [manager enqueuePageTaskWithId:@"page_farm_appear"
+                                          name:@"芭芭农场页面·任务与肥料"
+                                   isBusyBlock:nil
+                                 minObserveSec:2.5
+                                    timeoutSec:55.0
+                                    startBlock:^{
+                                        [manager queryFarmTaskListWithForce:YES];
+                                        [manager openFarmTaskPanelOnWebView];
+                                        [manager claimAllVisibleFarmRewardsOnWebView];
+                                    }];
             });
         }
-        if (manager.enableAutoGoldenBean) {
+        if (manager.enableGlobalAutomation && manager.enableAutoGoldenBean) {
+            NSUInteger epoch = manager.accountEpoch;
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2500 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
-                [manager runGoldenBeanAutomationWithForce:NO];
+                if (!manager.enableGlobalAutomation || !manager.enableAutoGoldenBean || manager.accountEpoch != epoch) return;
+                [manager enqueuePageTaskWithId:@"page_goldenbean_farm"
+                                          name:@"芭芭农场页面·金豆夺宝联动"
+                                   isBusyBlock:nil
+                                 minObserveSec:2.5
+                                    timeoutSec:55.0
+                                    startBlock:^{
+                                        [manager runGoldenBeanAutomationWithForce:NO];
+                                    }];
             });
         }
     }
-    if ([AntForestManager isManorURL:url] && manager.enableAutoManor) {
+    if ([AntForestManager isManorURL:url]) {
         id bridge = rewardBridgeFromController(self) ?: forestBridgeFromController(self);
         if (bridge && [bridge respondsToSelector:@selector(_doFlushMessageQueue:url:)]) {
             if (manager.manorBridge != bridge) {
                 manager.manorBridge = bridge;
                 manager.manorH5Url = url.absoluteString;
-                [manager recordStage:@"蚂蚁庄园：进入庄园，已就绪 Bridge，开始自动体检与任务调度..."];
+                [manager recordStage:@"蚂蚁庄园：进入庄园，已就绪 Bridge"];
             }
         }
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(500 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
-            [manager checkAndRunManorAutomations];
-        });
+        if (manager.enableGlobalAutomation && manager.enableAutoManor) {
+            NSUInteger epoch = manager.accountEpoch;
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(500 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
+                if (manager.enableGlobalAutomation && manager.enableAutoManor && manager.accountEpoch == epoch) {
+                    [manager checkAndRunManorAutomations];
+                }
+            });
+        }
     }
     addLogButton(self, revealLeaf);
 }
@@ -3965,53 +4483,48 @@ static inline BOOL isRelevantPluginURL(NSString *urlStr) {
 
 static const void *PortRPCOriginalIMPKey = &PortRPCOriginalIMPKey;
 static id portCallRPC(id self, SEL _cmd, id rpcConfig, id completeBlock) {
-    @try {
-        NSString *str = nil;
-        if ([rpcConfig isKindOfClass:NSString.class]) str = rpcConfig;
-        else if ([NSJSONSerialization isValidJSONObject:rpcConfig]) {
-            NSData *d = [NSJSONSerialization dataWithJSONObject:rpcConfig options:0 error:nil];
-            if (d) str = [[NSString alloc] initWithData:d encoding:NSUTF8StringEncoding];
-        }
-        if (!str) str = [rpcConfig description];
-        
-        NSString *opType = nil;
-        id reqDataObj = nil;
-        if ([rpcConfig isKindOfClass:NSDictionary.class]) {
-            opType = rpcConfig[@"operationType"];
-            reqDataObj = rpcConfig[@"requestData"];
-        } else {
-            @try {
-                id val = [rpcConfig valueForKey:@"operationType"];
-                if ([val isKindOfClass:NSString.class]) opType = val;
-            } @catch (NSException *e) {}
-            @try {
-                reqDataObj = [rpcConfig valueForKey:@"requestData"];
-            } @catch (NSException *e) {}
-        }
-        
-        NSString *reqDataStr = nil;
-        if ([NSJSONSerialization isValidJSONObject:reqDataObj]) {
-            NSData *d = [NSJSONSerialization dataWithJSONObject:reqDataObj options:0 error:nil];
-            if (d) reqDataStr = [[NSString alloc] initWithData:d encoding:NSUTF8StringEncoding];
-        } else if (reqDataObj) {
-            reqDataStr = [reqDataObj description];
-        }
-        
-        if (opType.length && reqDataStr.length && (!str.length || [str containsString:@"<"])) {
-            str = [NSString stringWithFormat:@"{\"operationType\":\"%@\",\"requestData\":%@}", opType, reqDataStr];
-        }
-        
-#if ENABLE_PROBE_LOGS
-        if (str.length && !isNoiseProbeLog(str)) {
-            AFProbeLog(@"\n🔍 [PatrolProbe-RPC-REQ]\n📦 %@", str);
-            [[AntForestManager sharedInstance] recordProbeLog:[NSString stringWithFormat:@"[RPC-REQ] %@", str]];
+    if ([[AntForestManager sharedInstance] isProbeActive]) {
+        @try {
+            NSString *str = nil;
+            if ([rpcConfig isKindOfClass:NSString.class]) str = rpcConfig;
+            else if ([NSJSONSerialization isValidJSONObject:rpcConfig]) {
+                NSData *d = [NSJSONSerialization dataWithJSONObject:rpcConfig options:0 error:nil];
+                if (d) str = [[NSString alloc] initWithData:d encoding:NSUTF8StringEncoding];
+            }
+            if (!str) str = [rpcConfig description];
             
-            NSString *preview = (reqDataStr ?: str);
-            if (preview.length > 500) preview = [preview substringToIndex:500];
-            [[AntForestManager sharedInstance] recordStage:[NSString stringWithFormat:@"🎯 探针·请求方法：%@\n入参：%@", opType ?: @"-", preview]];
-        }
-#endif
-    } @catch (NSException *e) {}
+            NSString *opType = nil;
+            id reqDataObj = nil;
+            if ([rpcConfig isKindOfClass:NSDictionary.class]) {
+                opType = rpcConfig[@"operationType"];
+                reqDataObj = rpcConfig[@"requestData"];
+            } else {
+                @try {
+                    id val = [rpcConfig valueForKey:@"operationType"];
+                    if ([val isKindOfClass:NSString.class]) opType = val;
+                } @catch (NSException *e) {}
+                @try {
+                    reqDataObj = [rpcConfig valueForKey:@"requestData"];
+                } @catch (NSException *e) {}
+            }
+            
+            NSString *reqDataStr = nil;
+            if ([NSJSONSerialization isValidJSONObject:reqDataObj]) {
+                NSData *d = [NSJSONSerialization dataWithJSONObject:reqDataObj options:0 error:nil];
+                if (d) reqDataStr = [[NSString alloc] initWithData:d encoding:NSUTF8StringEncoding];
+            } else if (reqDataObj) {
+                reqDataStr = [reqDataObj description];
+            }
+            
+            if (opType.length && reqDataStr.length && (!str.length || [str containsString:@"<"])) {
+                str = [NSString stringWithFormat:@"{\"operationType\":\"%@\",\"requestData\":%@}", opType, reqDataStr];
+            }
+            
+            if (str.length && !isNoiseProbeLog(str)) {
+                [[AntForestManager sharedInstance] recordProbeLog:[NSString stringWithFormat:@"[RPC-REQ] op=%@ payload=%@", opType ?: @"-", str]];
+            }
+        } @catch (NSException *e) {}
+    }
     
     IMP original = NULL;
     for (Class cls = object_getClass(self); cls && !original; cls = class_getSuperclass(cls)) {
@@ -4024,9 +4537,6 @@ static id portCallRPC(id self, SEL _cmd, id rpcConfig, id completeBlock) {
 }
 
 static BOOL hookRPCProbeMethod(Class cls) {
-#if !ENABLE_PROBE_LOGS
-    return NO;
-#else
     SEL selector = @selector(callRPC:completeBlock:);
     unsigned int methodCount = 0;
     Method *methods = class_copyMethodList(cls, &methodCount);
@@ -4043,7 +4553,6 @@ static BOOL hookRPCProbeMethod(Class cls) {
     method_setImplementation(target, (IMP)portCallRPC);
     if (methods) free(methods);
     return YES;
-#endif
 }
 
 static NSString *gLastRpcOperationType = nil;
@@ -4128,15 +4637,9 @@ static void portDoFlushMessageQueue(id self, SEL _cmd, id msg, id url) {
             }
         }
         
-#if ENABLE_PROBE_LOGS
-        if (msgStr.length && !isNoiseProbeLog(msgStr)) {
-            AFProbeLog(@"\n🔍 [PatrolProbe-REQ]\n📍 URL: %@\n📦 Request: %@\n", urlStr, msgStr);
-            [[AntForestManager sharedInstance] recordProbeLog:[NSString stringWithFormat:@"[REQ] URL: %@\nData: %@", urlStr, msgStr]];
-            
-            NSString *preview = msgStr.length > 500 ? [msgStr substringToIndex:500] : msgStr;
-            [[AntForestManager sharedInstance] recordStage:[NSString stringWithFormat:@"🎯 探针·JSBridge调用：\n%@", preview]];
+        if ([[AntForestManager sharedInstance] isProbeActive] && msgStr.length && !isNoiseProbeLog(msgStr)) {
+            [[AntForestManager sharedInstance] recordProbeLog:[NSString stringWithFormat:@"[H5-REQ] URL: %@\nData: %@", urlStr, msgStr]];
         }
-#endif
     } @catch (NSException *e) {}
     
     if (originalDoFlushMessageQueue) {
@@ -4144,7 +4647,6 @@ static void portDoFlushMessageQueue(id self, SEL _cmd, id msg, id url) {
     }
 }
 
-#if ENABLE_PROBE_LOGS
 static void (*originalCallJsApiFull)(id, SEL, id, id, id, unsigned long long, BOOL, id);
 static void (*originalCallJsApiShort)(id, SEL, id, id, id, id);
 static void (*originalFlushMsgWithUrl)(id, SEL, id, id);
@@ -4173,6 +4675,7 @@ static NSString *probeJsonString(id obj, NSUInteger maxLen) {
 }
 
 static void logProbeJsApiCall(id apiName, id url, id data) {
+    if (![[AntForestManager sharedInstance] isProbeActive]) return;
     @try {
         NSString *api = [apiName isKindOfClass:NSString.class] ? apiName : [apiName description];
         if (!api.length) return;
@@ -4186,107 +4689,123 @@ static void logProbeJsApiCall(id apiName, id url, id data) {
                            [lower containsString:@"oasis"] ||
                            [lower containsString:@"forest"];
         if (!interesting) return;
-        NSString *dataStr = probeJsonString(data, 1200);
+        NSString *dataStr = probeJsonString(data, 1600);
         if (dataStr.length && isNoiseProbeLog(dataStr)) return;
         NSString *urlStr = [url isKindOfClass:NSString.class] ? url : ([url respondsToSelector:@selector(absoluteString)] ? [url absoluteString] : @"");
         [[AntForestManager sharedInstance] recordProbeLog:[NSString stringWithFormat:@"[JSAPI:%@] url=%@ data=%@", api, urlStr ?: @"", dataStr]];
-        [[AntForestManager sharedInstance] recordStage:[NSString stringWithFormat:@"🎯 探针·H5真实请求[%@]：\n%@", api, dataStr]];
     } @catch (NSException *e) {}
 }
 
 static void portCallJsApiFull(id self, SEL _cmd, id apiName, id url, id data, unsigned long long callFrom, BOOL disableCheck, id cb) {
-    logProbeJsApiCall(apiName, url, data);
+    if ([[AntForestManager sharedInstance] isProbeActive]) {
+        logProbeJsApiCall(apiName, url, data);
+    }
     if (originalCallJsApiFull) {
         originalCallJsApiFull(self, _cmd, apiName, url, data, callFrom, disableCheck, cb);
     }
 }
 
 static void portCallJsApiShort(id self, SEL _cmd, id apiName, id url, id data, id cb) {
-    logProbeJsApiCall(apiName, url, data);
+    if ([[AntForestManager sharedInstance] isProbeActive]) {
+        logProbeJsApiCall(apiName, url, data);
+    }
     if (originalCallJsApiShort) {
         originalCallJsApiShort(self, _cmd, apiName, url, data, cb);
     }
 }
 
 static void portFlushMsgWithUrl(id self, SEL _cmd, id msg, id url) {
-    @try {
-        NSString *s = probeJsonString(msg, 1200);
-        if (s.length && ([s containsString:@"operationType"] || [s containsString:@"startApp"] || [s containsString:@"mtop"]) && !isNoiseProbeLog(s)) {
-            [[AntForestManager sharedInstance] recordProbeLog:[NSString stringWithFormat:@"[FLUSH-MSG] %@", s]];
-            [[AntForestManager sharedInstance] recordStage:[NSString stringWithFormat:@"🎯 探针·H5消息请求：\n%@", s]];
-        }
-    } @catch (NSException *e) {}
+    if ([[AntForestManager sharedInstance] isProbeActive]) {
+        @try {
+            NSString *s = probeJsonString(msg, 1600);
+            if (s.length && ([s containsString:@"operationType"] || [s containsString:@"startApp"] || [s containsString:@"mtop"]) && !isNoiseProbeLog(s)) {
+                [[AntForestManager sharedInstance] recordProbeLog:[NSString stringWithFormat:@"[FLUSH-MSG] %@", s]];
+            }
+        } @catch (NSException *e) {}
+    }
     if (originalFlushMsgWithUrl) {
         originalFlushMsgWithUrl(self, _cmd, msg, url);
     }
 }
 
 static void portDispatchMessage(id self, SEL _cmd, id msg) {
-    @try {
-        NSString *s = probeJsonString(msg, 1200);
-        if (s.length && ([s containsString:@"operationType"] || [s containsString:@"startApp"] || [s containsString:@"mtop"]) && !isNoiseProbeLog(s)) {
-            [[AntForestManager sharedInstance] recordProbeLog:[NSString stringWithFormat:@"[DISPATCH] %@", s]];
-            [[AntForestManager sharedInstance] recordStage:[NSString stringWithFormat:@"🎯 探针·Dispatch请求：\n%@", s]];
-        }
-    } @catch (NSException *e) {}
+    if ([[AntForestManager sharedInstance] isProbeActive]) {
+        @try {
+            NSString *s = probeJsonString(msg, 1600);
+            if (s.length && ([s containsString:@"operationType"] || [s containsString:@"startApp"] || [s containsString:@"mtop"]) && !isNoiseProbeLog(s)) {
+                [[AntForestManager sharedInstance] recordProbeLog:[NSString stringWithFormat:@"[DISPATCH] %@", s]];
+            }
+        } @catch (NSException *e) {}
+    }
     if (originalDispatchMessage) {
         originalDispatchMessage(self, _cmd, msg);
     }
 }
 
 static BOOL portDispatchFastMode(id self, SEL _cmd, id event, id cb) {
-    @try {
-        NSString *s = probeJsonString(event, 1200);
-        if (s.length && ([s containsString:@"operationType"] || [s containsString:@"rpc"] || [s containsString:@"startApp"]) && !isNoiseProbeLog(s)) {
-            [[AntForestManager sharedInstance] recordProbeLog:[NSString stringWithFormat:@"[FAST] %@", s]];
-            [[AntForestManager sharedInstance] recordStage:[NSString stringWithFormat:@"🎯 探针·Fast请求：\n%@", s]];
-        }
-    } @catch (NSException *e) {}
+    if ([[AntForestManager sharedInstance] isProbeActive]) {
+        @try {
+            NSString *s = probeJsonString(event, 1600);
+            if (s.length && ([s containsString:@"operationType"] || [s containsString:@"rpc"] || [s containsString:@"startApp"]) && !isNoiseProbeLog(s)) {
+                [[AntForestManager sharedInstance] recordProbeLog:[NSString stringWithFormat:@"[FAST] %@", s]];
+            }
+        } @catch (NSException *e) {}
+    }
     return originalDispatchFastMode ? originalDispatchFastMode(self, _cmd, event, cb) : NO;
 }
 
 static id portDTRpcExecuteOp(id self, SEL _cmd, id op) {
-    @try {
-        id method = nil;
-        id params = nil;
-        @try { method = [op valueForKey:@"method"]; } @catch (NSException *e) {}
-        @try { params = [op valueForKey:@"params"]; } @catch (NSException *e) {}
-        NSString *opType = nil;
-        if (method) {
-            @try { opType = [method valueForKey:@"operationType"]; } @catch (NSException *e) {}
-        }
-        if (!opType.length) {
-            @try { opType = [op valueForKey:@"operationType"]; } @catch (NSException *e) {}
-        }
-        if ([opType isKindOfClass:NSString.class] && opType.length && !isNoiseProbeLog(opType)) {
-            NSString *lower = opType.lowercaseString;
-            BOOL isForestRelated = [lower containsString:@"forest"] ||
-                                   [lower containsString:@"antiep"] ||
-                                   [lower containsString:@"ocean"] ||
-                                   [lower containsString:@"oasis"] ||
-                                   [lower containsString:@"lvzhou"] ||
-                                   [lower containsString:@"draw"] ||
-                                   [lower containsString:@"lottery"] ||
-                                   [lower containsString:@"vitality"] ||
-                                   [lower containsString:@"exchange"] ||
-                                   [lower containsString:@"task"] ||
-                                   [lower containsString:@"dodo"] ||
-                                   [lower containsString:@"monopoly"] ||
-                                   [lower containsString:@"green"] ||
-                                   [lower containsString:@"farm"] ||
-                                   [lower containsString:@"orchard"] ||
-                                   [lower containsString:@"manor"] ||
-                                   [lower containsString:@"park"];
-            if (isForestRelated) {
-                NSString *pStr = probeJsonString(params, 1200);
-                [[AntForestManager sharedInstance] recordProbeLog:[NSString stringWithFormat:@"[DTRPC-REQ] op=%@ params=%@", opType, pStr]];
-                [[AntForestManager sharedInstance] recordStage:[NSString stringWithFormat:@"🎯 探针·底层RPC请求：%@\n入参：%@", opType, pStr]];
+    BOOL probeOn = [[AntForestManager sharedInstance] isProbeActive];
+    NSString *capturedOpType = nil;
+    if (probeOn) {
+        @try {
+            id method = nil;
+            id params = nil;
+            @try { method = [op valueForKey:@"method"]; } @catch (NSException *e) {}
+            @try { params = [op valueForKey:@"params"]; } @catch (NSException *e) {}
+            NSString *opType = nil;
+            if (method) {
+                @try { opType = [method valueForKey:@"operationType"]; } @catch (NSException *e) {}
             }
-        }
-    } @catch (NSException *e) {}
-    return originalDTRpcExecuteOp ? originalDTRpcExecuteOp(self, _cmd, op) : nil;
+            if (!opType.length) {
+                @try { opType = [op valueForKey:@"operationType"]; } @catch (NSException *e) {}
+            }
+            if ([opType isKindOfClass:NSString.class] && opType.length && !isNoiseProbeLog(opType)) {
+                NSString *lower = opType.lowercaseString;
+                BOOL isForestRelated = [lower containsString:@"forest"] ||
+                                       [lower containsString:@"antiep"] ||
+                                       [lower containsString:@"ocean"] ||
+                                       [lower containsString:@"oasis"] ||
+                                       [lower containsString:@"lvzhou"] ||
+                                       [lower containsString:@"draw"] ||
+                                       [lower containsString:@"lottery"] ||
+                                       [lower containsString:@"vitality"] ||
+                                       [lower containsString:@"exchange"] ||
+                                       [lower containsString:@"task"] ||
+                                       [lower containsString:@"dodo"] ||
+                                       [lower containsString:@"monopoly"] ||
+                                       [lower containsString:@"green"] ||
+                                       [lower containsString:@"farm"] ||
+                                       [lower containsString:@"orchard"] ||
+                                       [lower containsString:@"manor"] ||
+                                       [lower containsString:@"park"];
+                if (isForestRelated) {
+                    capturedOpType = [opType copy];
+                    NSString *pStr = probeJsonString(params, 1600);
+                    [[AntForestManager sharedInstance] recordProbeLog:[NSString stringWithFormat:@"[DTRPC-REQ] op=%@ params=%@", opType, pStr]];
+                }
+            }
+        } @catch (NSException *e) {}
+    }
+    id result = originalDTRpcExecuteOp ? originalDTRpcExecuteOp(self, _cmd, op) : nil;
+    if (probeOn && capturedOpType.length && [[AntForestManager sharedInstance] isProbeActive]) {
+        @try {
+            NSString *rStr = probeJsonString(result, 2000);
+            [[AntForestManager sharedInstance] recordProbeLog:[NSString stringWithFormat:@"[DTRPC-RES] op=%@ result=%@", capturedOpType, rStr]];
+        } @catch (NSException *e) {}
+    }
+    return result;
 }
-#endif
 
 static id portTransformResponseData(id self, SEL _cmd, id value) {
     id controller = forestControllerForBridge(self);
@@ -4296,47 +4815,43 @@ static id portTransformResponseData(id self, SEL _cmd, id value) {
         NSString *bridgeUrlStr = [manager effectiveUrlForBridge:self];
         if (bridgeUrlStr.length) ctrlUrl = [NSURL URLWithString:bridgeUrlStr];
     }
-#if ENABLE_PROBE_LOGS
-    @try {
-        NSString *resStr = nil;
-        if ([NSJSONSerialization isValidJSONObject:value]) {
-            NSData *d = [NSJSONSerialization dataWithJSONObject:value options:0 error:nil];
-            if (d) resStr = [[NSString alloc] initWithData:d encoding:NSUTF8StringEncoding];
-        }
-        if (!resStr) resStr = [value description];
-        
-        if (resStr.length && !isNoiseProbeLog(resStr)) {
-            BOOL dbgRain = isEnergyRain(ctrlUrl, controller);
-            NSString *compactRes = resStr.length > 1800 ? [NSString stringWithFormat:@"%@...<len=%lu>", [resStr substringToIndex:1800], (unsigned long)resStr.length] : resStr;
-            [manager recordProbeLog:[NSString stringWithFormat:@"[RES] ctrl=%@ isRain=%d url=%@ data=%@",
-                                     controller ? NSStringFromClass([controller class]) : @"nil",
-                                     dbgRain,
-                                     ctrlUrl.absoluteString ?: @"nil",
-                                     compactRes]];
+    if ([manager isProbeActive]) {
+        @try {
+            NSString *resStr = nil;
+            if ([NSJSONSerialization isValidJSONObject:value]) {
+                NSData *d = [NSJSONSerialization dataWithJSONObject:value options:0 error:nil];
+                if (d) resStr = [[NSString alloc] initWithData:d encoding:NSUTF8StringEncoding];
+            }
+            if (!resStr) resStr = [value description];
             
-            NSString *preview = resStr.length > 500 ? [resStr substringToIndex:500] : resStr;
-            [manager recordStage:[NSString stringWithFormat:@"🎯 探针·服务端RPC回包(isRain=%d)：\n%@", dbgRain, preview]];
-            if ([value isKindOfClass:NSDictionary.class]) {
-                NSDictionary *playInfo = [value[@"taskTriggerPlayInfo"] isKindOfClass:NSDictionary.class] ? value[@"taskTriggerPlayInfo"] : nil;
-                NSArray *tList = [playInfo[@"taskList"] isKindOfClass:NSArray.class] ? playInfo[@"taskList"] : nil;
-                if (tList.count) {
-                    NSMutableArray *lines = [NSMutableArray array];
-                    for (NSDictionary *t in tList) {
-                        if (![t isKindOfClass:NSDictionary.class]) continue;
-                        NSString *sc = t[@"sceneCode"] ?: @"-";
-                        NSString *tt = t[@"taskType"] ?: @"-";
-                        NSString *st = t[@"taskStatus"] ?: @"-";
-                        NSString *ti = t[@"title"] ?: t[@"taskTitle"] ?: (t[@"bizInfo"] ? @"(biz)" : @"-");
-                        [lines addObject:[NSString stringWithFormat:@"%@|%@|%@|%@", sc, tt, st, ti]];
+            if (resStr.length && !isNoiseProbeLog(resStr)) {
+                BOOL dbgRain = isEnergyRain(ctrlUrl, controller);
+                NSString *compactRes = resStr.length > 2400 ? [NSString stringWithFormat:@"%@...<len=%lu>", [resStr substringToIndex:2400], (unsigned long)resStr.length] : resStr;
+                [manager recordProbeLog:[NSString stringWithFormat:@"[H5-RES] ctrl=%@ isRain=%d url=%@ data=%@",
+                                         controller ? NSStringFromClass([controller class]) : @"nil",
+                                         dbgRain,
+                                         ctrlUrl.absoluteString ?: @"nil",
+                                         compactRes]];
+                if ([value isKindOfClass:NSDictionary.class]) {
+                    NSDictionary *playInfo = [value[@"taskTriggerPlayInfo"] isKindOfClass:NSDictionary.class] ? value[@"taskTriggerPlayInfo"] : nil;
+                    NSArray *tList = [playInfo[@"taskList"] isKindOfClass:NSArray.class] ? playInfo[@"taskList"] : nil;
+                    if (tList.count) {
+                        NSMutableArray *lines = [NSMutableArray array];
+                        for (NSDictionary *t in tList) {
+                            if (![t isKindOfClass:NSDictionary.class]) continue;
+                            NSString *sc = t[@"sceneCode"] ?: @"-";
+                            NSString *tt = t[@"taskType"] ?: @"-";
+                            NSString *st = t[@"taskStatus"] ?: @"-";
+                            NSString *ti = t[@"title"] ?: t[@"taskTitle"] ?: (t[@"bizInfo"] ? @"(biz)" : @"-");
+                            [lines addObject:[NSString stringWithFormat:@"%@|%@|%@|%@", sc, tt, st, ti]];
+                        }
+                        NSString *summary = [NSString stringWithFormat:@"[LEYUAN-TASKS count=%lu] %@", (unsigned long)tList.count, [lines componentsJoinedByString:@" ; "]];
+                        [manager recordProbeLog:summary];
                     }
-                    NSString *summary = [NSString stringWithFormat:@"[LEYUAN-TASKS count=%lu] %@", (unsigned long)tList.count, [lines componentsJoinedByString:@" ; "]];
-                    [manager recordProbeLog:summary];
-                    [manager recordStage:[NSString stringWithFormat:@"🌴 探针·绿洲乐园任务列表(%lu项)：\n%@", (unsigned long)tList.count, [lines componentsJoinedByString:@"\n"]]];
                 }
             }
-        }
-    } @catch (NSException *e) {}
-#endif
+        } @catch (NSException *e) {}
+    }
     if (isEnergyRain(ctrlUrl, controller)) {
         if (originalTransformResponseData) {
             return originalTransformResponseData(self, _cmd, value);
@@ -4425,16 +4940,34 @@ static id portTransformResponseData(id self, SEL _cmd, id value) {
             if (isFirstBind) {
                 manager.farmBridge = self;
                 [manager recordStage:@"芭芭农场 · 已绑定农场 H5 Bridge"];
-                if (manager.enableAutoFarmTasks) {
+                if (manager.enableGlobalAutomation && manager.enableAutoFarmTasks) {
+                    NSUInteger epoch = manager.accountEpoch;
                     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1000 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
-                        [manager queryFarmTaskList];
-                        [manager openFarmTaskPanelOnWebView];
-                        [manager claimAllVisibleFarmRewardsOnWebView];
+                        if (!manager.enableGlobalAutomation || !manager.enableAutoFarmTasks || manager.accountEpoch != epoch) return;
+                        [manager enqueuePageTaskWithId:@"page_farm_bind"
+                                                  name:@"芭芭农场·首绑任务"
+                                           isBusyBlock:nil
+                                         minObserveSec:2.5
+                                            timeoutSec:55.0
+                                            startBlock:^{
+                                                [manager queryFarmTaskList];
+                                                [manager openFarmTaskPanelOnWebView];
+                                                [manager claimAllVisibleFarmRewardsOnWebView];
+                                            }];
                     });
                 }
-                if (manager.enableAutoGoldenBean) {
+                if (manager.enableGlobalAutomation && manager.enableAutoGoldenBean) {
+                    NSUInteger epoch = manager.accountEpoch;
                     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3000 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
-                        [manager runGoldenBeanAutomationWithForce:NO];
+                        if (!manager.enableGlobalAutomation || !manager.enableAutoGoldenBean || manager.accountEpoch != epoch) return;
+                        [manager enqueuePageTaskWithId:@"page_goldenbean_bind"
+                                                  name:@"芭芭农场首绑·金豆夺宝联动"
+                                           isBusyBlock:nil
+                                         minObserveSec:2.5
+                                            timeoutSec:55.0
+                                            startBlock:^{
+                                                [manager runGoldenBeanAutomationWithForce:NO];
+                                            }];
                     });
                 }
             }
@@ -4463,21 +4996,28 @@ static id portTransformResponseData(id self, SEL _cmd, id value) {
                                resData[@"floatingBeans"] != nil ||
                                resData[@"marketingPopupTask"] != nil ||
                                (resData[@"currentLevel"] != nil && resData[@"taskProgress"] != nil);
-            if (!isGbPayload) {
+            if (manager.enableGlobalAutomation && !isGbPayload) {
                 [manager handleFarmResponse:dict ?: resData];
             }
         }
-        if (isManor && manager.enableAutoManor) {
+        if (isManor) {
             // ManorProbe-RPC-REQ: 庄园自动化由 handleManorResponse 与静默 RPC 驱动
             BOOL isFirstBind = (manager.manorBridge != self);
             if (isFirstBind) {
                 manager.manorBridge = self;
                 [manager recordStage:@"蚂蚁庄园 · 已绑定庄园 H5 Bridge"];
-                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(500 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
-                    [manager checkAndRunManorAutomations];
-                });
+                if (manager.enableGlobalAutomation && manager.enableAutoManor) {
+                    NSUInteger epoch = manager.accountEpoch;
+                    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(500 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
+                        if (manager.enableGlobalAutomation && manager.enableAutoManor && manager.accountEpoch == epoch) {
+                            [manager checkAndRunManorAutomations];
+                        }
+                    });
+                }
             }
-            [manager handleManorResponse:dict ?: resData];
+            if (manager.enableGlobalAutomation && manager.enableAutoManor) {
+                [manager handleManorResponse:dict ?: resData];
+            }
         }
         if (ctrlUrl && isDodoURL(ctrlUrl) && self != manager.jsBridge) {
             if (manager.dodoBridge != self) {
@@ -4500,17 +5040,28 @@ static id portTransformResponseData(id self, SEL _cmd, id value) {
         }
         BOOL isMonopolyRpcResp = (gLastRpcOperationType.length && ([gLastRpcOperationType containsString:@"monopoly"] || [gLastRpcOperationType containsString:@"antisle"] || [gLastRpcOperationType containsString:@"hsdwy"]));
         BOOL hasMonopolyData = resData[@"usingCreatureInfo"] || dict[@"usingCreatureInfo"] || resData[@"creatureCode"] || dict[@"creatureCode"] || resData[@"monopoly"] || dict[@"monopoly"] || resData[@"totalDiceCount"] || dict[@"totalDiceCount"] || resData[@"diceCount"] || dict[@"diceCount"];
-        if ((isMonopolyRpcResp || hasMonopolyData) && manager.enableAutoPatrolNew && self != manager.jsBridge) {
+        if ((isMonopolyRpcResp || hasMonopolyData) && self != manager.jsBridge) {
             BOOL isFirstBind = (manager.monopolyBridge != self);
             if (isFirstBind) {
                 manager.monopolyBridge = self;
                 [manager recordStage:@"新版保护地 · 已绑定大富翁 H5 Bridge (RPC响应)"];
-                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(300 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
-                    [manager queryMonopolyTaskListWithForce:YES];
-                    if (!manager.monopolyDrawerOpened) {
-                        [manager openMonopolyTaskPanelOnWebView];
-                    }
-                });
+                if (manager.enableGlobalAutomation && manager.enableAutoPatrolNew) {
+                    NSUInteger epoch = manager.accountEpoch;
+                    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(300 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
+                        if (!manager.enableGlobalAutomation || !manager.enableAutoPatrolNew || manager.accountEpoch != epoch) return;
+                        [manager enqueuePageTaskWithId:@"page_monopoly_bind"
+                                                  name:@"新版保护地·首绑任务"
+                                           isBusyBlock:nil
+                                         minObserveSec:2.5
+                                            timeoutSec:45.0
+                                            startBlock:^{
+                                                [manager queryMonopolyTaskListWithForce:YES];
+                                                if (!manager.monopolyDrawerOpened) {
+                                                    [manager openMonopolyTaskPanelOnWebView];
+                                                }
+                                            }];
+                    });
+                }
             }
         }
         NSArray *taskInfoList = [resData[@"taskInfoList"] isKindOfClass:NSArray.class] ? resData[@"taskInfoList"] : ([dict[@"taskInfoList"] isKindOfClass:NSArray.class] ? dict[@"taskInfoList"] : nil);
@@ -4576,9 +5127,14 @@ static id portTransformResponseData(id self, SEL _cmd, id value) {
         if (!isManor) {
             [manager matchFriendIdAndBubbles:value];
         }
-        if (manager.enableAutoCollect && manager.enableSelfCollect && isMyHomeResponse(value, manager)) {
+        if (manager.enableGlobalAutomation && manager.enableAutoCollect && manager.enableSelfCollect && isMyHomeResponse(value, manager)) {
             manager.lastPkInteractionTime = 0;
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(700 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{ tryAutoCollectWaterGift(); });
+            NSUInteger epoch = manager.accountEpoch;
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(700 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
+                if (manager.enableGlobalAutomation && manager.accountEpoch == epoch) {
+                    tryAutoCollectWaterGift();
+                }
+            });
         }
     } @catch (NSException *e) {
         NSLog(@"[AntForestPort] portTransformResponseData caught exception: %@", e);
@@ -4660,6 +5216,45 @@ static void portDTViewDidAppear(UIViewController *self, SEL _cmd, BOOL animated)
     }
 }
 
+static void installRuntimeProbeHooksOnce(void) {
+    static dispatch_once_t probeOnceToken;
+    dispatch_once(&probeOnceToken, ^{
+        Class psdClass = NSClassFromString(@"PSDJsBridge");
+        Class rvkClass = NSClassFromString(@"RVKJsBridge");
+        Class targetBridgeClass = psdClass ?: rvkClass;
+        if (targetBridgeClass) {
+            hookMethod(targetBridgeClass, @selector(callJsApi:url:data:callFrom:disableCheckPermission:responseCallback:), (IMP)portCallJsApiFull, (IMP *)&originalCallJsApiFull);
+            hookMethod(targetBridgeClass, @selector(callJsApi:url:data:responseCallback:), (IMP)portCallJsApiShort, (IMP *)&originalCallJsApiShort);
+            hookMethod(targetBridgeClass, @selector(_flushMessageQueueWithMessage:url:), (IMP)portFlushMsgWithUrl, (IMP *)&originalFlushMsgWithUrl);
+            hookMethod(targetBridgeClass, @selector(_dispatchMessage:), (IMP)portDispatchMessage, (IMP *)&originalDispatchMessage);
+            hookMethod(targetBridgeClass, @selector(dispatchJsapiInFastMode:responseCallback:), (IMP)portDispatchFastMode, (IMP *)&originalDispatchFastMode);
+            if (rvkClass && rvkClass != targetBridgeClass) {
+                hookMethod(rvkClass, @selector(callJsApi:url:data:callFrom:disableCheckPermission:responseCallback:), (IMP)portCallJsApiFull, (IMP *)&originalCallJsApiFull);
+                hookMethod(rvkClass, @selector(callJsApi:url:data:responseCallback:), (IMP)portCallJsApiShort, (IMP *)&originalCallJsApiShort);
+                hookMethod(rvkClass, @selector(_flushMessageQueueWithMessage:url:), (IMP)portFlushMsgWithUrl, (IMP *)&originalFlushMsgWithUrl);
+                hookMethod(rvkClass, @selector(_dispatchMessage:), (IMP)portDispatchMessage, (IMP *)&originalDispatchMessage);
+                hookMethod(rvkClass, @selector(dispatchJsapiInFastMode:responseCallback:), (IMP)portDispatchFastMode, (IMP *)&originalDispatchFastMode);
+            }
+        }
+        Class dtRpcClientClass = NSClassFromString(@"DTRpcClient");
+        if (dtRpcClientClass) {
+            hookMethod(dtRpcClientClass, @selector(executeOperation:), (IMP)portDTRpcExecuteOp, (IMP *)&originalDTRpcExecuteOp);
+        }
+        int classCount = objc_getClassList(NULL, 0);
+        if (classCount > 0) {
+            Class *classes = (Class *)malloc(sizeof(Class) * classCount);
+            if (classes) {
+                classCount = objc_getClassList(classes, classCount);
+                for (int i = 0; i < classCount; i++) {
+                    hookRPCProbeMethod(classes[i]);
+                }
+                free(classes);
+            }
+        }
+        NSLog(@"[AntForestPort] Runtime H5 probe hooks installed lazily.");
+    });
+}
+
 __attribute__((constructor))
 static void installHooks(void) {
     @autoreleasepool {
@@ -4672,6 +5267,12 @@ static void installHooks(void) {
         [[NSNotificationCenter defaultCenter] addObserverForName:UIApplicationDidBecomeActiveNotification object:nil queue:NSOperationQueue.mainQueue usingBlock:^(__unused NSNotification *notification) {
             shouldRevealLeafOnNextForestAppearance = YES;
             [[AFStepSimulator shared] installAvailableHooks];
+        }];
+        [[NSNotificationCenter defaultCenter] addObserverForName:@"AntForestGlobalStateChanged" object:nil queue:NSOperationQueue.mainQueue usingBlock:^(__unused NSNotification *notification) {
+            refreshVisibleLeafButtonAppearance();
+        }];
+        [[NSNotificationCenter defaultCenter] addObserverForName:@"AntForestAccountSwitched" object:nil queue:NSOperationQueue.mainQueue usingBlock:^(__unused NSNotification *notification) {
+            refreshVisibleLeafButtonAppearance();
         }];
         [[AFStepSimulator shared] installAvailableHooks];
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ [[AFStepSimulator shared] installAvailableHooks]; });
@@ -4695,36 +5296,6 @@ static void installHooks(void) {
             hookMethod(targetBridgeClass, @selector(transformResponseData:), (IMP)portTransformResponseData, (IMP *)&originalTransformResponseData);
             hookMethod(targetBridgeClass, @selector(updateBridgeReadyStatus:), (IMP)portUpdateBridgeReadyStatus, (IMP *)&originalUpdateBridgeReadyStatus);
             hookMethod(targetBridgeClass, @selector(_doFlushMessageQueue:url:), (IMP)portDoFlushMessageQueue, (IMP *)&originalDoFlushMessageQueue);
-#if ENABLE_PROBE_LOGS
-            hookMethod(targetBridgeClass, @selector(callJsApi:url:data:callFrom:disableCheckPermission:responseCallback:), (IMP)portCallJsApiFull, (IMP *)&originalCallJsApiFull);
-            hookMethod(targetBridgeClass, @selector(callJsApi:url:data:responseCallback:), (IMP)portCallJsApiShort, (IMP *)&originalCallJsApiShort);
-            hookMethod(targetBridgeClass, @selector(_flushMessageQueueWithMessage:url:), (IMP)portFlushMsgWithUrl, (IMP *)&originalFlushMsgWithUrl);
-            hookMethod(targetBridgeClass, @selector(_dispatchMessage:), (IMP)portDispatchMessage, (IMP *)&originalDispatchMessage);
-            hookMethod(targetBridgeClass, @selector(dispatchJsapiInFastMode:responseCallback:), (IMP)portDispatchFastMode, (IMP *)&originalDispatchFastMode);
-            if (rvkClass && rvkClass != targetBridgeClass) {
-                hookMethod(rvkClass, @selector(callJsApi:url:data:callFrom:disableCheckPermission:responseCallback:), (IMP)portCallJsApiFull, (IMP *)&originalCallJsApiFull);
-                hookMethod(rvkClass, @selector(callJsApi:url:data:responseCallback:), (IMP)portCallJsApiShort, (IMP *)&originalCallJsApiShort);
-                hookMethod(rvkClass, @selector(_flushMessageQueueWithMessage:url:), (IMP)portFlushMsgWithUrl, (IMP *)&originalFlushMsgWithUrl);
-                hookMethod(rvkClass, @selector(_dispatchMessage:), (IMP)portDispatchMessage, (IMP *)&originalDispatchMessage);
-                hookMethod(rvkClass, @selector(dispatchJsapiInFastMode:responseCallback:), (IMP)portDispatchFastMode, (IMP *)&originalDispatchFastMode);
-            }
-            Class dtRpcClientClass = NSClassFromString(@"DTRpcClient");
-            if (dtRpcClientClass) {
-                hookMethod(dtRpcClientClass, @selector(executeOperation:), (IMP)portDTRpcExecuteOp, (IMP *)&originalDTRpcExecuteOp);
-            }
-#endif
-        }
-        
-        int classCount = objc_getClassList(NULL, 0);
-        if (classCount > 0) {
-            Class *classes = (Class *)malloc(sizeof(Class) * classCount);
-            if (classes) {
-                classCount = objc_getClassList(classes, classCount);
-                for (int i = 0; i < classCount; i++) {
-                    hookRPCProbeMethod(classes[i]);
-                }
-                free(classes);
-            }
         }
         NSLog(@"[AntForestPort] Bridge and controllers hooked safely.");
     }

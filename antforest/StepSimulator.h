@@ -14,6 +14,8 @@ typedef NS_ENUM(NSInteger, AFStepSimulatorMode) {
 
 + (instancetype)shared;
 - (void)updateEnabled:(BOOL)enabled minStep:(NSInteger)minStep maxStep:(NSInteger)maxStep mode:(AFStepSimulatorMode)mode;
+- (void)reloadSettings;
+- (void)switchToUserId:(NSString * _Nullable)userId;
 - (NSInteger)simulatedStepForRealStep:(NSInteger)realStep;
 - (void)installAvailableHooks;
 - (NSString *)hookStatusText;

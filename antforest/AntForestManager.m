@@ -6,11 +6,19 @@
 //
 
 #import "AntForestManager.h"
+#import "StepSimulator.h"
 #import <UIKit/UIKit.h>
 #import <CommonCrypto/CommonDigest.h>
 #import <objc/runtime.h>
 #import <objc/message.h>
 #import "Tool.h"
+
+@interface AntForestManager ()
+@property (nonatomic, copy, readwrite, nullable) NSString *activeProfileUserId;
+@property (nonatomic, copy, readwrite, nullable) NSString *currentSerialTaskName;
+@property (nonatomic, readwrite) BOOL isSerialQueueRunning;
+@property (nonatomic, readwrite) NSUInteger accountEpoch;
+@end
 
 @implementation AntForestManager
 
@@ -65,11 +73,104 @@ static NSMutableDictionary<NSString *, NSNumber *> *lastAnimalCollectAttemptTime
 static NSMutableSet<NSString *> *shieldReportedFriendsInRound = nil;
 static NSMutableDictionary<NSString *, NSNumber *> *sShieldedFriendsExpireMs = nil;
 static NSMutableSet<NSString *> *sDoubleCollectCheckedUsers = nil;
+static NSMutableSet<NSString *> *sCollectedWateringBids = nil;
+static NSMutableSet<NSString *> *sSkippedWateringBids = nil;
+
+static BOOL afStringIndicatesFriendWatering(id rawValue) {
+    if (![rawValue isKindOfClass:NSString.class]) return NO;
+    NSString *trimmed = [(NSString *)rawValue stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    if (trimmed.length == 0) return NO;
+    NSString *lower = [trimmed lowercaseString];
+    if ([lower isEqualToString:@"water"] ||
+        [lower containsString:@"watering"] ||
+        [lower containsString:@"jiaoshui"] ||
+        [lower containsString:@"friendwater"] ||
+        [lower containsString:@"friend_water"] ||
+        [lower containsString:@"watergift"] ||
+        [lower containsString:@"water_gift"] ||
+        [lower containsString:@"waterenergy"] ||
+        [lower containsString:@"water_energy"] ||
+        [lower containsString:@"transferenergy"] ||
+        [lower containsString:@"transfer_energy"] ||
+        [trimmed containsString:@"浇水"] ||
+        [trimmed containsString:@"赠能"]) {
+        return YES;
+    }
+    return NO;
+}
+
+static BOOL afIsFriendWateringBubble(NSDictionary *bubble) {
+    if (![bubble isKindOfClass:NSDictionary.class]) return NO;
+    NSString *bizType = [NSString stringWithFormat:@"%@", bubble[@"bizType"] ?: @""];
+    NSString *lowerBiz = [bizType lowercaseString];
+    if ([lowerBiz isEqualToString:@"fuhuo"] ||
+        [lowerBiz isEqualToString:@"baohuhuizeng"] ||
+        [lowerBiz isEqualToString:@"yubeizan"] ||
+        [lowerBiz containsString:@"animal"] ||
+        [lowerBiz containsString:@"creature"] ||
+        [lowerBiz containsString:@"reborn"] ||
+        [lowerBiz containsString:@"protect"] ||
+        [lowerBiz containsString:@"revive"]) {
+        return NO;
+    }
+    for (NSString *key in @[ @"bizType", @"businessType", @"subBizType", @"bubbleType", @"produceType", @"type", @"source", @"title", @"displayName", @"desc" ]) {
+        if (afStringIndicatesFriendWatering(bubble[key])) return YES;
+    }
+    id business = bubble[@"business"];
+    if ([business isKindOfClass:NSString.class]) {
+        if (afStringIndicatesFriendWatering(business)) return YES;
+    } else if ([business isKindOfClass:NSDictionary.class]) {
+        NSDictionary *bizDict = (NSDictionary *)business;
+        for (NSString *key in @[ @"businessType", @"bizType", @"type", @"code", @"bigIconDisplayName", @"smallIconDisplayName", @"name", @"title" ]) {
+            if (afStringIndicatesFriendWatering(bizDict[key])) return YES;
+        }
+    }
+    id rawExt = bubble[@"extInfo"];
+    NSDictionary *extDict = nil;
+    if ([rawExt isKindOfClass:NSDictionary.class]) {
+        extDict = (NSDictionary *)rawExt;
+    } else if ([rawExt isKindOfClass:NSString.class] && [(NSString *)rawExt length] > 0) {
+        NSData *extData = [(NSString *)rawExt dataUsingEncoding:NSUTF8StringEncoding];
+        if (extData) {
+            id parsed = [NSJSONSerialization JSONObjectWithData:extData options:0 error:nil];
+            if ([parsed isKindOfClass:NSDictionary.class]) extDict = (NSDictionary *)parsed;
+        }
+    }
+    if (extDict) {
+        for (NSString *key in @[ @"bizType", @"businessType", @"subBizType", @"bubbleType", @"source", @"title", @"desc" ]) {
+            if (afStringIndicatesFriendWatering(extDict[key])) return YES;
+        }
+    }
+    return NO;
+}
+static NSInteger sReviveRobFlagBatchesPending = 0;
+static NSInteger sOceanFillBatchesPending = 0;
+static NSTimeInterval sManorActionInFlightUntil = 0;
+static NSMutableArray<NSDictionary *> *afSerialTaskQueue = nil;
+static BOOL afSerialTaskActive = NO;
+static BOOL afSerialWaitingGap = NO;
+static NSUInteger afSerialRunToken = 0;
+static NSString *afCurrentSerialTaskId = nil;
+static NSMutableDictionary<NSString *, NSNumber *> *afThrottleTimes = nil;
+
+static BOOL afThrottleReady(NSString *key, NSTimeInterval minInterval) {
+    if (!key.length) return YES;
+    @synchronized (afm) {
+        if (!afThrottleTimes) afThrottleTimes = [NSMutableDictionary dictionary];
+        NSTimeInterval now = [[NSDate date] timeIntervalSince1970];
+        NSNumber *last = afThrottleTimes[key];
+        if (last && (now - last.doubleValue < minInterval)) {
+            return NO;
+        }
+        afThrottleTimes[key] = @(now);
+        return YES;
+    }
+}
 
 static NSString *getTaskActiveStartTimeString(void) {
     NSString *t = AntForestManager.sharedInstance.rewardTaskStartTime;
     if (!t.length) {
-        t = [NSUserDefaults.standardUserDefaults stringForKey:@"rewardTaskStartTime"];
+        t = [AntForestManager.sharedInstance userStringForKey:@"rewardTaskStartTime"];
     }
     return t.length ? t : @"07:00";
 }
@@ -93,7 +194,10 @@ static NSInteger sManorLastValidChickenCount = 0;
 
 static NSTimeInterval getManorRiskCooldownUntil(void) {
     if (sManorRiskCooldownUntil <= 0) {
-        sManorRiskCooldownUntil = [[NSUserDefaults standardUserDefaults] doubleForKey:@"manorRiskCooldownUntil"];
+        id val = [[AntForestManager sharedInstance] userObjectForKey:@"manorRiskCooldownUntil"];
+        if ([val respondsToSelector:@selector(doubleValue)]) {
+            sManorRiskCooldownUntil = [val doubleValue];
+        }
     }
     return sManorRiskCooldownUntil;
 }
@@ -104,13 +208,16 @@ static BOOL isManorRiskRestricted(void) {
     NSTimeInterval now = [[NSDate date] timeIntervalSince1970];
     if (now < until) return YES;
     sManorRiskCooldownUntil = 0;
-    [[NSUserDefaults standardUserDefaults] removeObjectForKey:@"manorRiskCooldownUntil"];
+    [[AntForestManager sharedInstance] removeUserObjectForKey:@"manorRiskCooldownUntil"];
     return NO;
 }
 
 static NSTimeInterval getForestFriendRiskCooldownUntil(void) {
     if (sForestFriendRiskCooldownUntil <= 0) {
-        sForestFriendRiskCooldownUntil = [[NSUserDefaults standardUserDefaults] doubleForKey:@"forestFriendRiskCooldownUntil"];
+        id val = [[AntForestManager sharedInstance] userObjectForKey:@"forestFriendRiskCooldownUntil"];
+        if ([val respondsToSelector:@selector(doubleValue)]) {
+            sForestFriendRiskCooldownUntil = [val doubleValue];
+        }
     }
     return sForestFriendRiskCooldownUntil;
 }
@@ -121,7 +228,7 @@ static BOOL isForestFriendRestricted(void) {
     NSTimeInterval now = [[NSDate date] timeIntervalSince1970];
     if (now < until) return YES;
     sForestFriendRiskCooldownUntil = 0;
-    [[NSUserDefaults standardUserDefaults] removeObjectForKey:@"forestFriendRiskCooldownUntil"];
+    [[AntForestManager sharedInstance] removeUserObjectForKey:@"forestFriendRiskCooldownUntil"];
     return NO;
 }
 
@@ -179,9 +286,6 @@ dispatch_queue_t globalSerialQueueTest;
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
         afm=[[self alloc]init];
-#if !ENABLE_PROBE_LOGS
-        [afm clearProbeLogs];
-#endif
         
         // 创建一个串行队列
         globalSerialQueueQuery = dispatch_queue_create("antforest_query", DISPATCH_QUEUE_SERIAL);
@@ -197,7 +301,10 @@ dispatch_queue_t globalSerialQueueTest;
         lastAnimalCollectAttemptTimes = [NSMutableDictionary dictionary];
         shieldReportedFriendsInRound = [NSMutableSet set];
         sDoubleCollectCheckedUsers = [NSMutableSet set];
-        afm.rewardTaskStartTime = [[NSUserDefaults standardUserDefaults] stringForKey:@"rewardTaskStartTime"] ?: @"07:00";
+        afSerialTaskQueue = [NSMutableArray array];
+        afThrottleTimes = [NSMutableDictionary dictionary];
+        afm.taskIntervalSeconds = 8.0;
+        afm.rewardTaskStartTime = @"07:00";
         [afm ensureBackgroundPulseTimer];
         
         [[NSNotificationCenter defaultCenter] addObserverForName:UIApplicationSignificantTimeChangeNotification object:nil queue:[NSOperationQueue mainQueue] usingBlock:^(__unused NSNotification * _Nonnull note) {
@@ -206,14 +313,24 @@ dispatch_queue_t globalSerialQueueTest;
         
         [[NSNotificationCenter defaultCenter] addObserverForName:UIApplicationDidBecomeActiveNotification object:nil queue:[NSOperationQueue mainQueue] usingBlock:^(NSNotification * _Nonnull note) {
             [afm checkAndResetTodayEnergyIfNeeded];
-            if (isEnergyPriorityQuietWindow()) {
+            if (!afm.enableGlobalAutomation || isEnergyPriorityQuietWindow()) {
                 return;
             }
+            NSUInteger activeEpoch = afm.accountEpoch;
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(800 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
+                if (!afm.enableGlobalAutomation || afm.accountEpoch != activeEpoch) return;
                 [afm notifyActiveH5PageToRefresh];
                 if (afm.enableAutoFarmTasks && afm.farmBridge) {
-                    [afm queryFarmTaskListWithForce:YES];
-                    [afm claimAllVisibleFarmRewardsOnWebView];
+                    [afm enqueuePageTaskWithId:@"page_farm_resume"
+                                          name:@"芭芭农场(回前台)"
+                                   isBusyBlock:^BOOL{ return vitalityTaskRunning || vitalityTaskQueue.count > 0; }
+                                 minObserveSec:2.5
+                                    timeoutSec:60.0
+                                    startBlock:^{
+                        if (!afm.enableGlobalAutomation || !afm.enableAutoFarmTasks || !afm.farmBridge) return;
+                        [afm queryFarmTaskListWithForce:YES];
+                        [afm claimAllVisibleFarmRewardsOnWebView];
+                    }];
                 }
             });
         }];
@@ -403,18 +520,18 @@ static NSString *waterTodayKey(void) {
 }
 
 static NSMutableDictionary<NSString *, NSNumber *> *waterDailyCounts(void) {
-    NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
+    AntForestManager *manager = [AntForestManager sharedInstance];
     NSString *today = waterTodayKey();
-    if (![[defaults stringForKey:@"waterDailyDate"] isEqualToString:today]) {
-        [defaults setObject:today forKey:@"waterDailyDate"];
-        [defaults setObject:@{} forKey:@"waterDailyCounts"];
+    if (![[manager userStringForKey:@"waterDailyDate"] isEqualToString:today]) {
+        [manager setUserObject:today forKey:@"waterDailyDate"];
+        [manager setUserObject:@{} forKey:@"waterDailyCounts"];
     }
-    NSDictionary *saved = [defaults dictionaryForKey:@"waterDailyCounts"] ?: @{};
+    NSDictionary *saved = [manager userDictionaryForKey:@"waterDailyCounts"] ?: @{};
     return [saved mutableCopy];
 }
 
 static void saveWaterDailyCounts(NSDictionary *counts) {
-    [NSUserDefaults.standardUserDefaults setObject:counts forKey:@"waterDailyCounts"];
+    [[AntForestManager sharedInstance] setUserObject:counts forKey:@"waterDailyCounts"];
 }
 
 static NSString *waterJSONString(id value) {
@@ -662,37 +779,36 @@ static BOOL canReviveFriendBubble(NSDictionary *dictRank) {
 }
 
 static NSInteger reviveDailyCount(void) {
-    NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
+    AntForestManager *manager = [AntForestManager sharedInstance];
     NSString *today = getCurrentDateString();
-    if (![[defaults stringForKey:@"autoReviveDate"] isEqualToString:today]) {
-        [defaults setObject:today forKey:@"autoReviveDate"];
-        [defaults setObject:@[] forKey:@"autoReviveSuccessFriendsToday"];
-        [defaults setBool:NO forKey:@"autoReviveLimitReachedToday"];
-        [defaults setInteger:0 forKey:@"autoReviveCount"];
-        [defaults synchronize];
+    if (![[manager userStringForKey:@"autoReviveDate"] isEqualToString:today]) {
+        [manager setUserObject:today forKey:@"autoReviveDate"];
+        [manager setUserObject:@[] forKey:@"autoReviveSuccessFriendsToday"];
+        [manager setUserBool:NO forKey:@"autoReviveLimitReachedToday"];
+        [manager setUserInteger:0 forKey:@"autoReviveCount"];
         [reviveQueue removeAllObjects];
         [reviveQueuedIds removeAllObjects];
     }
-    if ([defaults boolForKey:@"autoReviveLimitReachedToday"]) {
+    if ([manager userBoolForKey:@"autoReviveLimitReachedToday" defaultValue:NO]) {
         return 6;
     }
-    NSArray *successList = [defaults arrayForKey:@"autoReviveSuccessFriendsToday"];
+    NSArray *successList = [manager userArrayForKey:@"autoReviveSuccessFriendsToday"];
     if ([successList isKindOfClass:NSArray.class]) {
         return successList.count;
     }
     // 首次运行或兼容旧版本：清空旧版本残留的脏数据 autoReviveCount，重置为 0
-    [defaults setObject:@[] forKey:@"autoReviveSuccessFriendsToday"];
-    [defaults setBool:NO forKey:@"autoReviveLimitReachedToday"];
-    [defaults setInteger:0 forKey:@"autoReviveCount"];
-    [defaults synchronize];
+    [manager setUserObject:@[] forKey:@"autoReviveSuccessFriendsToday"];
+    [manager setUserBool:NO forKey:@"autoReviveLimitReachedToday"];
+    [manager setUserInteger:0 forKey:@"autoReviveCount"];
     return 0;
 }
 
 - (void)reviveRefreshRewardIfNeeded {
-    if (!reviveRewardRefreshNeeded || !self.enableSelfCollect || !self.jsBridge) return;
+    if (!self.enableGlobalAutomation || !reviveRewardRefreshNeeded || !self.enableSelfCollect || !self.jsBridge) return;
     reviveRewardRefreshNeeded = NO;
+    NSUInteger epoch = self.accountEpoch;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1200 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
-        if (self.enableSelfCollect && self.jsBridge) {
+        if (self.enableGlobalAutomation && self.accountEpoch == epoch && self.enableSelfCollect && self.jsBridge) {
             [self recordStage:@"复活奖励：请求本人首页"];
             [self queryMyBubbles];
         }
@@ -709,6 +825,12 @@ static NSInteger reviveDailyCount(void) {
 }
 
 - (void)reviveSendNext {
+    if (!self.enableGlobalAutomation) {
+        reviveRunning = NO;
+        reviveCurrentUserId = nil;
+        [reviveQueue removeAllObjects];
+        return;
+    }
     if (!isWithinReviveHours() || isForestFriendRestricted()) {
         reviveRunning = NO;
         reviveCurrentUserId = nil;
@@ -727,7 +849,7 @@ static NSInteger reviveDailyCount(void) {
         }
     }
     if (reviveDailyCount() >= 6) {
-        [NSUserDefaults.standardUserDefaults setInteger:6 forKey:@"autoReviveCount"];
+        [self setUserInteger:6 forKey:@"autoReviveCount"];
         [self recordStage:@"复活 · 帮复活能量已达支付宝官方上限（6/6 次）"];
         reviveRunning = NO;
         reviveCurrentUserId = nil;
@@ -787,24 +909,21 @@ static NSTimeInterval sReviveRobFlagScanActiveAt = 0;
 
 // 对齐 Sesame-GR：通过 fillUserRobFlag 批量探测全量好友的 canProtectBubble（防风控降频：冷却 2 小时、每日最多 3 次、单次最多 80 人、每批 1.8~2.5s 随机抖动）
 - (void)scanFriendsForReviveViaRobFlag {
-    if (!self.enableAutoRevive || !isWithinReviveHours() || isForestFriendRestricted() || !self.jsBridge) return;
+    if (!self.enableGlobalAutomation || !self.enableAutoRevive || !isWithinReviveHours() || isForestFriendRestricted() || !self.jsBridge) return;
     if (reviveDailyCount() >= 6) return;
-    static NSTimeInterval sLastReviveRobFlagScanTime = 0;
+    if (!afThrottleReady(@"reviveRobFlagScan", 7200.0)) return;
     NSTimeInterval now = [[NSDate date] timeIntervalSince1970];
-    if (now - sLastReviveRobFlagScanTime < 7200.0) return;
     NSString *today = getCurrentDateString();
-    NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
-    NSString *savedDay = [defaults stringForKey:@"reviveRobFlagScanDate"];
-    NSInteger todayScans = [savedDay isEqualToString:today] ? [defaults integerForKey:@"reviveRobFlagScanCount"] : 0;
+    NSString *savedDay = [self userStringForKey:@"reviveRobFlagScanDate"];
+    NSInteger todayScans = [savedDay isEqualToString:today] ? [self userIntegerForKey:@"reviveRobFlagScanCount" defaultValue:0] : 0;
     if (todayScans >= 3) return;
     NSArray<NSString *> *allUids = nil;
     @synchronized(self) {
         allUids = [self.friendsRank.allKeys copy];
     }
     if (!allUids.count) return;
-    sLastReviveRobFlagScanTime = now;
-    [defaults setObject:today forKey:@"reviveRobFlagScanDate"];
-    [defaults setInteger:(todayScans + 1) forKey:@"reviveRobFlagScanCount"];
+    [self setUserObject:today forKey:@"reviveRobFlagScanDate"];
+    [self setUserInteger:(todayScans + 1) forKey:@"reviveRobFlagScanCount"];
     
     NSMutableArray<NSString *> *targetUids = [NSMutableArray array];
     for (NSString *uid in allUids) {
@@ -816,6 +935,7 @@ static NSTimeInterval sReviveRobFlagScanActiveAt = 0;
     if (!targetUids.count) return;
     sReviveRobFlagScanActiveAt = now;
     
+    NSUInteger epoch = self.accountEpoch;
     NSUInteger batchSize = 20;
     double cumulativeDelay = 1.5;
     for (NSUInteger i = 0; i < targetUids.count; i += batchSize) {
@@ -828,8 +948,10 @@ static NSTimeInterval sReviveRobFlagScanActiveAt = 0;
         NSString *uidsJson = [quoted componentsJoinedByString:@","];
         double fireDelay = cumulativeDelay;
         cumulativeDelay += 1.8 + (arc4random_uniform(700) / 1000.0);
+        sReviveRobFlagBatchesPending++;
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(fireDelay * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-            if (!self.enableAutoRevive || !isWithinReviveHours() || isForestFriendRestricted() || reviveDailyCount() >= 6 || !self.jsBridge) return;
+            if (sReviveRobFlagBatchesPending > 0) sReviveRobFlagBatchesPending--;
+            if (self.accountEpoch != epoch || !self.enableGlobalAutomation || !self.enableAutoRevive || !isWithinReviveHours() || isForestFriendRestricted() || reviveDailyCount() >= 6 || !self.jsBridge) return;
             NSString *ts = [NSString stringWithFormat:@"%ld", (long)([[NSDate date] timeIntervalSince1970] * 1000)];
             NSString *cbId = [NSString stringWithFormat:@"rpc_af_silent_revive_robflag_%@.%@", ts, [AntForestManager getNumberRandom:12]];
             NSString *arg = [NSString stringWithFormat:@"[{\"handlerName\":\"rpc\",\"data\":{\"operationType\":\"alipay.antforest.forest.h5.fillUserRobFlag\",\"showError\":false,\"showLoading\":false,\"headers\":{\"source\":\"chInfo_ch_appcenter__chsub_9patch\",\"ags-source\":\"chInfo_ch_appcenter__chsub_9patch\"},\"requestData\":[{\"userIdList\":[%@],\"source\":\"chInfo_ch_appcenter__chsub_9patch\"}],\"getResponse\":true},\"callbackId\":\"%@\"}]", uidsJson, cbId];
@@ -839,13 +961,12 @@ static NSTimeInterval sReviveRobFlagScanActiveAt = 0;
 }
 
 - (void)queueAutoReviveForUser:(NSString *)userId {
+    if (!self.enableGlobalAutomation) return;
     if (!isWithinReviveHours() || isForestFriendRestricted()) return;
     if (!self.enableAutoRevive || !userId.length || [userId isEqualToString:self.myUserId]) return;
     NSInteger count = reviveDailyCount();
     if (count >= 6) {
-        static NSDate *lastLimitLoggedDate = nil;
-        if (!lastLimitLoggedDate || [[NSDate date] timeIntervalSinceDate:lastLimitLoggedDate] > 180) {
-            lastLimitLoggedDate = [NSDate date];
+        if (afThrottleReady(@"reviveLimitLog", 180.0)) {
             [self recordStage:[NSString stringWithFormat:@"复活 · 帮复活能量今日已达 6/6 上限，跳过后续好友（今日已成功复活 %ld 位）", (long)count]];
         }
         return;
@@ -860,7 +981,7 @@ static NSTimeInterval sReviveRobFlagScanActiveAt = 0;
 }
 
 - (void)handleAutoReviveResponse:(id)args {
-    if (!reviveRunning || ![args isKindOfClass:NSDictionary.class]) return;
+    if (!self.enableGlobalAutomation || !reviveRunning || ![args isKindOfClass:NSDictionary.class]) return;
     NSDictionary *dict = (NSDictionary *)args;
     NSDictionary *resData = [dict[@"resData"] isKindOfClass:NSDictionary.class] ? dict[@"resData"] : dict;
     if (!resData) return;
@@ -870,12 +991,11 @@ static NSTimeInterval sReviveRobFlagScanActiveAt = 0;
                      [[resData[@"resultCode"] description] isEqualToString:@"SUCCESS"] ||
                      [[dict[@"resultCode"] description] isEqualToString:@"SUCCESS"];
     if (isSuccess) {
-        NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
-        NSMutableArray *successList = [[defaults arrayForKey:@"autoReviveSuccessFriendsToday"] ?: @[] mutableCopy];
+        NSMutableArray *successList = [([self userArrayForKey:@"autoReviveSuccessFriendsToday"] ?: @[]) mutableCopy];
         if (reviveCurrentUserId.length && ![successList containsObject:reviveCurrentUserId]) {
             [successList addObject:reviveCurrentUserId];
-            [defaults setObject:successList forKey:@"autoReviveSuccessFriendsToday"];
-            [defaults setInteger:successList.count forKey:@"autoReviveCount"];
+            [self setUserObject:successList forKey:@"autoReviveSuccessFriendsToday"];
+            [self setUserInteger:successList.count forKey:@"autoReviveCount"];
         }
         if (reviveCurrentUserId.length) [reviveQueuedIds addObject:reviveCurrentUserId];
         NSInteger count = successList.count;
@@ -889,9 +1009,10 @@ static NSTimeInterval sReviveRobFlagScanActiveAt = 0;
         reviveRunning = NO;
         reviveCurrentUserId = nil;
         reviveRequestToken++;
+        NSUInteger epoch = self.accountEpoch;
         double delaySec = 1.2 + (arc4random_uniform(1000) / 1000.0);
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delaySec * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-            if (self.enableAutoRevive) [self reviveSendNext];
+            if (self.enableGlobalAutomation && self.accountEpoch == epoch && self.enableAutoRevive) [self reviveSendNext];
         });
     } else {
         NSString *code = waterResponseCode(resData);
@@ -901,9 +1022,10 @@ static NSTimeInterval sReviveRobFlagScanActiveAt = 0;
             reviveRunning = NO;
             reviveCurrentUserId = nil;
             reviveRequestToken++;
+            NSUInteger epoch = self.accountEpoch;
             double delaySec = 1.0 + (arc4random_uniform(800) / 1000.0);
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delaySec * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                if (self.enableAutoRevive) [self reviveSendNext];
+                if (self.enableGlobalAutomation && self.accountEpoch == epoch && self.enableAutoRevive) [self reviveSendNext];
             });
             return;
         }
@@ -920,9 +1042,8 @@ static NSTimeInterval sReviveRobFlagScanActiveAt = 0;
                             [memo containsString:@"今天复活次数已达上限"] ||
                             [memo containsString:@"每日最多帮助"];
         if (isDailyLimit) {
-            [NSUserDefaults.standardUserDefaults setBool:YES forKey:@"autoReviveLimitReachedToday"];
-            [NSUserDefaults.standardUserDefaults setInteger:6 forKey:@"autoReviveCount"];
-            [NSUserDefaults.standardUserDefaults synchronize];
+            [self setUserBool:YES forKey:@"autoReviveLimitReachedToday"];
+            [self setUserInteger:6 forKey:@"autoReviveCount"];
             [self recordStage:@"复活 · 帮复活能量已达支付宝官方上限（今天已用完，明天再继续吧）"];
             reviveRunning = NO;
             reviveCurrentUserId = nil;
@@ -1078,6 +1199,7 @@ static NSTimeInterval sReviveRobFlagScanActiveAt = 0;
 }
 
 - (void)startLaunchWateringThenCollect {
+    if (!self.enableGlobalAutomation) return;
     BOOL shouldCollect = self.enableAutoCollect;
     if (waterLaunchAttempted) {
         if (shouldCollect) [self autoCollectBubbles];
@@ -1094,8 +1216,8 @@ static NSTimeInterval sReviveRobFlagScanActiveAt = 0;
         if (shouldCollect) [self autoCollectBubbles];
         return;
     }
-    collectAfterLaunchWater = shouldCollect;
-    [self startWateringSelectedFriendsWithReason:@"蚂蚁森林自动浇水"];
+    collectAfterLaunchWater = NO;
+    [self enqueueLaunchWateringThenCycle];
 }
 
 - (void)handleWaterResponse:(id)args {
@@ -1189,13 +1311,15 @@ static NSTimeInterval sReviveRobFlagScanActiveAt = 0;
 
 - (void)startScheduledWaterTimer {
     [self.scheduledWaterTimer invalidate];
+    self.scheduledWaterTimer = nil;
+    if (!self.enableGlobalAutomation || !self.enableAutoWater) return;
     self.scheduledWaterTimer = [NSTimer timerWithTimeInterval:1.0 target:self selector:@selector(checkScheduledWater) userInfo:nil repeats:YES];
     [[NSRunLoop mainRunLoop] addTimer:self.scheduledWaterTimer forMode:NSRunLoopCommonModes];
     [self checkScheduledWater];
 }
 
 - (void)checkScheduledWater {
-    if (!self.enableAutoWater) return;
+    if (!self.enableGlobalAutomation || !self.enableAutoWater) return;
     NSDateFormatter *formatter = [[NSDateFormatter alloc] init]; formatter.dateFormat = @"HH:mm";
     NSString *time = [formatter stringFromDate:NSDate.date];
     if (![self.waterScheduledTimes containsObject:time]) return;
@@ -1203,7 +1327,7 @@ static NSTimeInterval sReviveRobFlagScanActiveAt = 0;
     NSString *minute = [formatter stringFromDate:NSDate.date];
     if ([lastWaterScheduledMinute isEqualToString:minute]) return;
     lastWaterScheduledMinute = minute;
-    [self startWateringSelectedFriendsWithReason:@"定时浇水"];
+    [self enqueueScheduledWatering];
 }
 
 - (void)updateWaterFriendListFromResponse:(NSDictionary *)dict {
@@ -1244,8 +1368,7 @@ static NSTimeInterval sReviveRobFlagScanActiveAt = 0;
     @synchronized(self) { fnSnap = [self.friendsName copy]; }
     NSData *data = [NSKeyedArchiver archivedDataWithRootObject:fnSnap requiringSecureCoding:NO error:nil];
     if (data) {
-        [[NSUserDefaults standardUserDefaults] setObject:data forKey:@"friendsName"];
-        [[NSUserDefaults standardUserDefaults] synchronize];
+        [self setUserObject:data forKey:@"friendsName"];
     }
     waterFriendRefreshPending = NO;
     [self ensureFriendProfilesLoaded];
@@ -1412,14 +1535,23 @@ static BOOL isNoiseProbeLog(NSString *log) {
     return NO;
 }
 
+- (NSString *)probeLogFilePathForCurrentUser {
+    NSString *docPath = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
+    NSString *uid = self.activeProfileUserId.length ? self.activeProfileUserId : @"default";
+    return [docPath stringByAppendingPathComponent:[NSString stringWithFormat:@"AntForestProbe_%@.log", uid]];
+}
+
+- (BOOL)isProbeActive {
+    return self.enableProbeLogging && !self.enableGlobalAutomation;
+}
+
 - (void)recordProbeLog:(NSString *)log {
-#if !ENABLE_PROBE_LOGS
-    return;
-#else
-    if (!log.length) return;
+    if (![self isProbeActive] || !log.length) return;
+    static dispatch_queue_t probeWriteQueue = nil;
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
         patrolProbeLogs = [NSMutableArray array];
+        probeWriteQueue = dispatch_queue_create("com.antforest.probewrite", DISPATCH_QUEUE_SERIAL);
     });
     NSString *timeStr = getCurrentDateTimeString();
     NSString *entry = [NSString stringWithFormat:@"[%@] %@", timeStr, log];
@@ -1429,10 +1561,9 @@ static BOOL isNoiseProbeLog(NSString *log) {
             [patrolProbeLogs removeObjectAtIndex:0];
         }
     }
-    dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_BACKGROUND, 0), ^{
+    NSString *filePath = [self probeLogFilePathForCurrentUser];
+    dispatch_async(probeWriteQueue, ^{
         @try {
-            NSString *docPath = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
-            NSString *filePath = [docPath stringByAppendingPathComponent:@"AntForestPatrolProbe.log"];
             NSFileHandle *handle = [NSFileHandle fileHandleForWritingAtPath:filePath];
             if (!handle) {
                 [[NSFileManager defaultManager] createFileAtPath:filePath contents:nil attributes:nil];
@@ -1443,34 +1574,28 @@ static BOOL isNoiseProbeLog(NSString *log) {
             [handle closeFile];
         } @catch (NSException *e) {}
     });
-#endif
 }
 
 - (void)clearProbeLogs {
     @synchronized (patrolProbeLogs) {
         [patrolProbeLogs removeAllObjects];
     }
+    NSString *filePath = [self probeLogFilePathForCurrentUser];
     dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_BACKGROUND, 0), ^{
         @try {
-            NSString *docPath = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
-            NSString *filePath = [docPath stringByAppendingPathComponent:@"AntForestPatrolProbe.log"];
             [[NSFileManager defaultManager] removeItemAtPath:filePath error:nil];
         } @catch (NSException *e) {}
     });
 }
 
 - (NSArray<NSString *> *)probeRecords {
-#if !ENABLE_PROBE_LOGS
-    return @[];
-#else
     @synchronized (patrolProbeLogs) {
         if (patrolProbeLogs.count > 0) {
             return [patrolProbeLogs copy];
         }
     }
     @try {
-        NSString *docPath = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
-        NSString *filePath = [docPath stringByAppendingPathComponent:@"AntForestPatrolProbe.log"];
+        NSString *filePath = [self probeLogFilePathForCurrentUser];
         if ([[NSFileManager defaultManager] fileExistsAtPath:filePath]) {
             NSString *content = [NSString stringWithContentsOfFile:filePath encoding:NSUTF8StringEncoding error:nil];
             if (content.length) {
@@ -1485,7 +1610,6 @@ static BOOL isNoiseProbeLog(NSString *log) {
         }
     } @catch (NSException *e) {}
     return @[];
-#endif
 }
 
 static dispatch_source_t sBackgroundPulseTimer = nil;
@@ -1500,6 +1624,7 @@ static dispatch_source_t sBackgroundPulseTimer = nil;
         __weak typeof(self) weakSelf = self;
         dispatch_source_set_event_handler(sBackgroundPulseTimer, ^{
             dispatch_async(dispatch_get_main_queue(), ^{
+                if (!weakSelf.enableGlobalAutomation) return;
                 [weakSelf checkScheduledCollect];
                 [weakSelf checkScanDeadlockWatchdog];
             });
@@ -1526,12 +1651,16 @@ static dispatch_source_t sBackgroundPulseTimer = nil;
     if (interval <= 0) {
         interval = 300;
     }
+    self.collectInterval = interval;
+    if (!self.enableGlobalAutomation || !self.enableAutoCollect || !self.enableBackgroundLoop) {
+        [self stopAutoCollectTimer];
+        return;
+    }
     if (self.autoCollectTimer.isValid && self.collectInterval == interval) {
         return;
     }
     [self.autoCollectTimer invalidate];
     self.autoCollectTimer = nil;
-    self.collectInterval = interval;
     self.failedTimes = 0; //每次重新启动定时器时 失败次数均要置 0
     [self recordStage:[NSString stringWithFormat:@"后台循环已启动（%ld 分钟）", (long)MAX(1, interval / 60)]];
     
@@ -1543,7 +1672,6 @@ static dispatch_source_t sBackgroundPulseTimer = nil;
                                                    repeats:YES];
     [[NSRunLoop mainRunLoop] addTimer:self.autoCollectTimer forMode:NSRunLoopCommonModes];
     [self ensureBackgroundPulseTimer];
-    [self.autoCollectTimer fire];
 }
 
 -(void)stopAutoCollectTimer {
@@ -1553,6 +1681,8 @@ static dispatch_source_t sBackgroundPulseTimer = nil;
 
 -(void)startScheduledCollectTimer {
     [self.scheduledCollectTimer invalidate];
+    self.scheduledCollectTimer = nil;
+    if (!self.enableGlobalAutomation || !self.enableAutoCollect) return;
     // 提升为 1.0 秒高频轮询，精准命中整点 00 秒（无缝秒级抢跑）
     self.scheduledCollectTimer = [NSTimer timerWithTimeInterval:1.0
                                                          target:self
@@ -1567,23 +1697,21 @@ static dispatch_source_t sBackgroundPulseTimer = nil;
 -(void)checkAndResetTodayEnergyIfNeeded {
     NSString *today = getCurrentDateString();
     if (!today.length) return;
-    NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
-    NSString *savedDate = [defaults stringForKey:@"todayCollectedEnergyDate"];
+    NSString *savedDate = [self userStringForKey:@"todayCollectedEnergyDate"];
     if (!savedDate.length || ![savedDate isEqualToString:today]) {
-        BOOL hadEnergy = (self.todayCollectedEnergy != 0 || [defaults integerForKey:@"todayCollectedEnergy"] != 0);
+        BOOL hadEnergy = (self.todayCollectedEnergy != 0 || [self userIntegerForKey:@"todayCollectedEnergy" defaultValue:0] != 0);
         self.todayCollectedEnergy = 0;
-        [defaults setInteger:0 forKey:@"todayCollectedEnergy"];
-        [defaults setObject:today forKey:@"todayCollectedEnergyDate"];
+        [self setUserInteger:0 forKey:@"todayCollectedEnergy"];
+        [self setUserObject:today forKey:@"todayCollectedEnergyDate"];
         if (savedDate.length) {
-            [defaults removeObjectForKey:@"oceanLimitReachedToday"];
-            [defaults removeObjectForKey:@"oceanCleanedFriendsToday"];
+            [self removeUserObjectForKey:@"oceanLimitReachedToday"];
+            [self removeUserObjectForKey:@"oceanCleanedFriendsToday"];
             @synchronized (self) {
                 if (recordedCollectedBubbles) [recordedCollectedBubbles removeAllObjects];
                 if (pendingCollectBubbles) [pendingCollectBubbles removeAllObjects];
                 if (todayCollectedAnimalKeys) [todayCollectedAnimalKeys removeAllObjects];
             }
         }
-        [defaults synchronize];
         if (hadEnergy || savedDate.length) {
             dispatch_async(dispatch_get_main_queue(), ^{
                 [[NSNotificationCenter defaultCenter] postNotificationName:@"LogUpdated" object:nil];
@@ -1594,7 +1722,7 @@ static dispatch_source_t sBackgroundPulseTimer = nil;
 
 -(void)collectMaturedWaitingBubbles {
     @try {
-        if (!self.enableAutoCollect || !self.jsBridge) return;
+        if (!self.enableGlobalAutomation || !self.enableAutoCollect || !self.jsBridge) return;
         NSTimeInterval nowSec = [[NSDate date] timeIntervalSince1970];
         if (self.lastPkInteractionTime > 0 && (nowSec - self.lastPkInteractionTime < 25.0)) return;
         long long nowMs = (long long)(nowSec * 1000.0);
@@ -1653,16 +1781,18 @@ static dispatch_source_t sBackgroundPulseTimer = nil;
             @synchronized (self) {
                 snapshot = [self.friendsBubbles copy];
             }
-            if (snapshot) {
+            NSString *saveKey = [self userDefaultsKey:@"friendsBubbles"];
+            if (snapshot && saveKey.length) {
                 dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_LOW, 0), ^{
                     NSData *data = [NSKeyedArchiver archivedDataWithRootObject:snapshot requiringSecureCoding:NO error:nil];
                     if (data) {
-                        [[NSUserDefaults standardUserDefaults] setObject:data forKey:@"friendsBubbles"];
+                        [[NSUserDefaults standardUserDefaults] setObject:data forKey:saveKey];
                     }
                 });
             }
         }
         if (maturedList.count > 0) {
+            NSUInteger epoch = self.accountEpoch;
             NSMutableSet<NSString *> *queriedUsers = [NSMutableSet set];
             for (NSDictionary *item in maturedList) {
                 NSString *uid = item[@"userId"];
@@ -1673,11 +1803,14 @@ static dispatch_source_t sBackgroundPulseTimer = nil;
                 NSString *targetDesc = [uid isEqualToString:self.myUserId] ? @"自己" : [NSString stringWithFormat:@"好友“%@”", friendName];
                 [self recordStage:[NSString stringWithFormat:@"⚡️ 蹲点秒收：%@的等待能量球已到点成熟，立即触发毫秒级抢收！", targetDesc]];
                 dispatch_async(globalSerialQueueCollect, ^{
-                    [[AntForestManager sharedInstance] collectBubbles:uid bubblesId:bid];
+                    if (self.enableGlobalAutomation && self.accountEpoch == epoch) {
+                        [[AntForestManager sharedInstance] collectBubbles:uid bubblesId:bid];
+                    }
                 });
                 if (![queriedUsers containsObject:uid]) {
                     [queriedUsers addObject:uid];
                     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(300 * NSEC_PER_MSEC)), globalSerialQueueQuery, ^{
+                        if (!self.enableGlobalAutomation || self.accountEpoch != epoch) return;
                         if ([uid isEqualToString:self.myUserId]) {
                             [[AntForestManager sharedInstance] queryMyBubbles];
                         } else {
@@ -1694,8 +1827,11 @@ static dispatch_source_t sBackgroundPulseTimer = nil;
 
 -(void)checkScheduledCollect {
     [self checkAndResetTodayEnergyIfNeeded];
-    if (!self.enableAutoCollect) return;
-    [self collectMaturedWaitingBubbles];
+    if (!self.enableGlobalAutomation || !self.enableAutoCollect) return;
+    // 严格单轨：若当前有其他顺序任务运行中，不并行抢发蹲点请求，待空闲或由扫描阶段收割
+    if (!self.isSerialQueueRunning) {
+        [self collectMaturedWaitingBubbles];
+    }
     
     NSDate *nowDate = [NSDate date];
     NSDateFormatter *formatter = [[NSDateFormatter alloc] init];
@@ -1711,7 +1847,7 @@ static dispatch_source_t sBackgroundPulseTimer = nil;
     BOOL isMorningPeakWave = NO;
     if ([time hasPrefix:@"07:"]) {
         NSInteger minVal = [[time substringFromIndex:3] integerValue];
-        if (minVal > 0 && minVal <= 30 && !self.isScanRunning) {
+        if (minVal > 0 && minVal <= 30 && !self.isScanRunning && !self.isSerialQueueRunning) {
             NSTimeInterval elapsedSinceLast = lastCollectStartedAt ? [nowDate timeIntervalSinceDate:lastCollectStartedAt] : 999.0;
             if ((minVal % 2 == 0 && elapsedSinceLast >= 60.0) || elapsedSinceLast >= 110.0) {
                 isMorningPeakWave = YES;
@@ -1860,7 +1996,7 @@ static inline BOOL isStrictPkOperationName(NSString *opType) {
 -(void)requestNextTakeLook {
     __block NSUInteger requestToken = 0;
     @synchronized (self) {
-        if (!takeLookRunning || !self.enableAutoCollect || !self.jsBridge || isForestFriendRestricted() || takeLookTotalRounds >= kTakeLookMaxRounds) {
+        if (!self.enableGlobalAutomation || !takeLookRunning || !self.enableAutoCollect || !self.jsBridge || isForestFriendRestricted() || takeLookTotalRounds >= kTakeLookMaxRounds) {
             NSString *reason = isForestFriendRestricted() ? @"账号风控冷却中" : (takeLookTotalRounds >= kTakeLookMaxRounds ? @"达到安全上限" : @"任务已停止或桥接不可用");
             takeLookRunning = NO;
             takeLookWaitingForFriend = NO;
@@ -1961,10 +2097,9 @@ static inline BOOL isStrictPkOperationName(NSString *opType) {
 
 - (BOOL)isAnimalEnergyCollectedTodayForCode:(NSString *)code name:(NSString *)name {
     NSString *today = getCurrentDateString();
-    NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
     
     // 1. 全局单日已收标记
-    NSString *savedAnimalDate = [defaults stringForKey:@"todayAnimalEnergyCollectedDate"];
+    NSString *savedAnimalDate = [self userStringForKey:@"todayAnimalEnergyCollectedDate"];
     if ([today isEqualToString:savedAnimalDate]) {
         return YES;
     }
@@ -1972,13 +2107,13 @@ static inline BOOL isStrictPkOperationName(NSString *opType) {
     // 2. 按动物名/Code 维度检查
     if (code.length) {
         NSString *kCode = [NSString stringWithFormat:@"animal_%@_%@", today, code];
-        if ([todayCollectedAnimalKeys containsObject:kCode] || [defaults boolForKey:kCode]) {
+        if ([todayCollectedAnimalKeys containsObject:kCode] || [self userBoolForKey:kCode defaultValue:NO]) {
             return YES;
         }
     }
     if (name.length) {
         NSString *kName = [NSString stringWithFormat:@"animal_%@_%@", today, name];
-        if ([todayCollectedAnimalKeys containsObject:kName] || [defaults boolForKey:kName]) {
+        if ([todayCollectedAnimalKeys containsObject:kName] || [self userBoolForKey:kName defaultValue:NO]) {
             return YES;
         }
     }
@@ -1987,26 +2122,21 @@ static inline BOOL isStrictPkOperationName(NSString *opType) {
 
 - (void)markAnimalEnergyCollectedTodayForCode:(NSString *)code name:(NSString *)name reason:(NSString *)reason {
     NSString *today = getCurrentDateString();
-    NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
-    [defaults setObject:today forKey:@"todayAnimalEnergyCollectedDate"];
+    [self setUserObject:today forKey:@"todayAnimalEnergyCollectedDate"];
     
     if (!todayCollectedAnimalKeys) todayCollectedAnimalKeys = [NSMutableSet set];
     if (code.length) {
         NSString *kCode = [NSString stringWithFormat:@"animal_%@_%@", today, code];
         [todayCollectedAnimalKeys addObject:kCode];
-        [defaults setBool:YES forKey:kCode];
+        [self setUserBool:YES forKey:kCode];
     }
     if (name.length) {
         NSString *kName = [NSString stringWithFormat:@"animal_%@_%@", today, name];
         [todayCollectedAnimalKeys addObject:kName];
-        [defaults setBool:YES forKey:kName];
+        [self setUserBool:YES forKey:kName];
     }
-    [defaults synchronize];
     
-    static NSTimeInterval lastLockLogTime = 0;
-    NSTimeInterval now = [[NSDate date] timeIntervalSince1970];
-    if (now - lastLockLogTime > 300.0) {
-        lastLockLogTime = now;
+    if (afThrottleReady(@"animalLockLog", 300.0)) {
         NSString *aName = name.length ? name : (code.length ? code : @"巡护伙伴");
         [self recordStage:[NSString stringWithFormat:@"诊断 · 保护地巡护 · %@今日能量已确认收取/不可收（%@），锁定单日防重", aName, reason ?: @"防重生效"]];
     }
@@ -2015,14 +2145,12 @@ static inline BOOL isStrictPkOperationName(NSString *opType) {
 -(void)queryUsingCreatureInfo {
     if (!self.jsBridge) return;
     // 若今日巡护动物能量已确认收取，跳过轮询，避免无意义的网络开销
+    if (!self.enableGlobalAutomation) return;
     if ([self isAnimalEnergyCollectedTodayForCode:nil name:nil]) return;
     
-    static NSTimeInterval lastQueryCreatureTime = 0;
-    NSTimeInterval now = [[NSDate date] timeIntervalSince1970];
-    if (now - lastQueryCreatureTime < 3.0) return;
-    lastQueryCreatureTime = now;
+    if (!afThrottleReady(@"queryUsingCreature", 3.0)) return;
     
-    NSString *effectiveUid = self.myUserId.length ? self.myUserId : ([[NSUserDefaults standardUserDefaults] stringForKey:@"lastKnownUserId"] ?: @"");
+    NSString *effectiveUid = self.myUserId.length ? self.myUserId : ([self userStringForKey:@"lastKnownUserId"] ?: @"");
     NSString *uuid = [[NSUUID UUID] UUIDString];
     NSString *timeStamp = [NSString stringWithFormat:@"%ld", (long)[[NSDate date] timeIntervalSince1970] * 1000];
     NSString *rand = [AntForestManager getNumberRandom:15];
@@ -2033,7 +2161,7 @@ static inline BOOL isStrictPkOperationName(NSString *opType) {
 }
 
 -(void)collectMonopolyCreatureEnergyWithCode:(NSString *)creatureCode shortDay:(NSString *)shortDay energy:(NSInteger)energy name:(NSString *)name {
-    if (!self.jsBridge) return;
+    if (!self.enableGlobalAutomation || !self.jsBridge) return;
     NSString *code = creatureCode.length ? creatureCode : @"hongshandongwuyuan#dani";
     NSString *aName = name.length ? name : @"巡护伙伴";
     
@@ -2077,6 +2205,7 @@ static inline BOOL isStrictPkOperationName(NSString *opType) {
 }
 
 -(void)receiveAnimalEnergyWithPropId:(NSString *)propId propType:(NSString *)propType animalId:(NSString *)animalId energy:(NSInteger)energy name:(NSString *)name isCollected:(BOOL)isCollected {
+    if (!self.enableGlobalAutomation) return;
     if ((!self.enableAutoCollect && !self.enableSelfCollect && !self.enableAutoPatrolNew) || !self.jsBridge) return;
     NSString *pType = propType ?: @"";
     NSString *aId = animalId ?: @"";
@@ -2187,7 +2316,7 @@ static NSTimeInterval lastMyBubblesQueryTime = 0;
     if (now - lastMyBubblesQueryTime < 10.0) return;
     lastMyBubblesQueryTime = now;
     
-    [self recordStage:@"请求本人首页（含赠能）"];
+    [self recordStage:self.enableCollectWateringBubbles ? @"请求本人首页（含好友浇水球）" : @"请求本人首页（不含好友浇水球）"];
     [[AntForestManager sharedLock] lock];
     
     NSString *version = @"20241025";
@@ -2235,6 +2364,11 @@ static NSTimeInterval lastMyBubblesQueryTime = 0;
 
 //收集能量球
 -(void)collectBubbles:(NSString*)uid bubblesId:(NSString*)bids {
+    [self collectBubbles:uid bubblesId:bids isWateringGift:NO];
+}
+
+-(void)collectBubbles:(NSString*)uid bubblesId:(NSString*)bids isWateringGift:(BOOL)isWateringGift {
+    if (!self.enableGlobalAutomation) return;
     NSString *userId = [uid isKindOfClass:NSString.class] ? uid : [uid description];
     NSString *bubbleIds = [bids isKindOfClass:NSString.class] ? bids : [bids description];
     if (!self.enableAutoCollect || !userId.length || !bubbleIds.length) return;
@@ -2243,7 +2377,11 @@ static NSTimeInterval lastMyBubblesQueryTime = 0;
         return;
     }
     BOOL isSelf = [userId isEqualToString:self.myUserId];
-    if (isSelf && !self.enableSelfCollect) {
+    if (isWateringGift) {
+        if (!self.enableCollectWateringBubbles) {
+            return;
+        }
+    } else if (isSelf && !self.enableSelfCollect) {
         [self recordStage:@"已跳过本人能量"];
         return;
     }
@@ -2321,7 +2459,7 @@ static NSTimeInterval sOceanRiskCooldownUntil = 0;
 static NSTimeInterval sLastOceanSweepTime = 0;
 
 -(void)cleanMyOceanThoroughly {
-    if (!isWithinTaskActiveHours()) return;
+    if (!self.enableGlobalAutomation || !isWithinTaskActiveHours()) return;
     NSTimeInterval now = [[NSDate date] timeIntervalSince1970];
     if (now < sOceanRiskCooldownUntil) return;
     if (!self.enableCleanOcean || (!self.jsBridge && !self.oceanBridge)) return;
@@ -2332,23 +2470,21 @@ static NSTimeInterval sLastOceanSweepTime = 0;
 // 神奇海洋持续监控（独立于每日一次性任务，与收能量/蚂蚁庄园照看同级）：
 // 定期清理自己海域新刷出的垃圾、收取成熟海洋能量球与惊喜拼图，并在未达每日 20 位上限前错峰清理好友海域（无垃圾/无能量球时全程静默零日志）
 -(void)runOceanBackgroundMonitor {
-    if (!self.enableCleanOcean || !isWithinTaskActiveHours() || isEnergyPriorityQuietWindow() || isForestFriendRestricted()) return;
+    if (!self.enableGlobalAutomation || !self.enableCleanOcean || !isWithinTaskActiveHours() || isEnergyPriorityQuietWindow() || isForestFriendRestricted()) return;
     NSTimeInterval now = [[NSDate date] timeIntervalSince1970];
     if (now < sOceanRiskCooldownUntil) return;
     PSDJsBridge *bridge = self.oceanBridge ?: self.jsBridge;
     if (!bridge) return;
-    static NSTimeInterval sLastOceanMonitorAt = 0;
-    static NSTimeInterval sLastOceanFriendSweepAt = 0;
     NSTimeInterval minGap = (self.collectSpeedMode == 2) ? 480.0 : ((self.collectSpeedMode == 1) ? 600.0 : 900.0);
-    if (sLastOceanMonitorAt > 0 && (now - sLastOceanMonitorAt < minGap)) return;
-    sLastOceanMonitorAt = now;
+    if (!afThrottleReady(@"oceanBackgroundMonitor", minGap)) return;
+    NSUInteger epoch = self.accountEpoch;
     
     // 1. 立即清理自己海域全部新垃圾（无垃圾时不打印日志）
     [self cleanMyOceanThoroughly];
     
     // 2. 1.4 秒后轻量查询海洋首页 queryHomePage：自动收取成熟海洋能量球 (bubbleVOList) 与开启惊喜拼图（无能量球时零日志）
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.4 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        if (!self.enableCleanOcean || isEnergyPriorityQuietWindow() || isForestFriendRestricted()) return;
+        if (!self.enableGlobalAutomation || self.accountEpoch != epoch || !self.enableCleanOcean || isEnergyPriorityQuietWindow() || isForestFriendRestricted()) return;
         PSDJsBridge *b = self.oceanBridge ?: self.jsBridge;
         if (!b) return;
         NSString *ts = [NSString stringWithFormat:@"%ld", (long)([[NSDate date] timeIntervalSince1970] * 1000)];
@@ -2360,12 +2496,10 @@ static NSTimeInterval sLastOceanSweepTime = 0;
     
     // 3. 若今日尚未帮满 20 位好友清理，每隔 >= 25 分钟错峰补清一批好友海域（已满 20/20 则完全静默不再拉排行榜）
     NSString *today = getCurrentDateString();
-    NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
-    BOOL limitReached = [[defaults stringForKey:@"oceanCleanedDate"] isEqualToString:today] && [defaults boolForKey:@"oceanLimitReachedToday"];
-    if (!limitReached && (sLastOceanFriendSweepAt == 0 || (now - sLastOceanFriendSweepAt >= 1500.0))) {
-        sLastOceanFriendSweepAt = now;
+    BOOL limitReached = [[self userStringForKey:@"oceanCleanedDate"] isEqualToString:today] && [self userBoolForKey:@"oceanLimitReachedToday" defaultValue:NO];
+    if (!limitReached && afThrottleReady(@"oceanFriendSweep", 1500.0)) {
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.2 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-            if (self.enableCleanOcean && !isEnergyPriorityQuietWindow() && !isForestFriendRestricted()) {
+            if (self.enableGlobalAutomation && self.accountEpoch == epoch && self.enableCleanOcean && !isEnergyPriorityQuietWindow() && !isForestFriendRestricted()) {
                 [self queryOceanFriendList];
             }
         });
@@ -2374,8 +2508,8 @@ static NSTimeInterval sLastOceanSweepTime = 0;
 
 //清理自己的海域
 -(void)cleanMyOcean{
-    if (!isWithinTaskActiveHours()) return;
-    NSString *selfUid = self.myUserId.length ? self.myUserId : ([[NSUserDefaults standardUserDefaults] stringForKey:@"lastKnownUserId"] ?: @"");
+    if (!self.enableGlobalAutomation || !isWithinTaskActiveHours()) return;
+    NSString *selfUid = self.myUserId.length ? self.myUserId : ([self userStringForKey:@"lastKnownUserId"] ?: @"");
     if (!selfUid.length) return;
     self.lastCleanedOceanUserId = selfUid;
     NSString *timeStamp = [NSString stringWithFormat:@"%ld",(long)[[NSDate  date] timeIntervalSince1970]*1000];
@@ -2395,7 +2529,7 @@ static NSTimeInterval sLastOceanSweepTime = 0;
 
 //清理朋友的海域（对齐 Sesame-GR：先 queryFriendPage 再 cleanFriendOcean）
 -(void)cleanFriendsOcean:(NSString*)uid{
-    if (!isWithinTaskActiveHours()) return;
+    if (!self.enableGlobalAutomation || !isWithinTaskActiveHours()) return;
     if (!uid.length) return;
     self.lastCleanedOceanUserId = uid;
     NSString *timeStamp = [NSString stringWithFormat:@"%ld",(long)[[NSDate  date] timeIntervalSince1970]*1000];
@@ -2430,18 +2564,17 @@ static NSTimeInterval sLastOceanSweepTime = 0;
         }
         return;
     }
-    if (!self.enableCleanOcean) return;
+    if (!self.enableGlobalAutomation || !self.enableCleanOcean) return;
     NSTimeInterval nowTs = [[NSDate date] timeIntervalSince1970];
     if (nowTs < sOceanRiskCooldownUntil) return;
     sLastOceanSweepTime = nowTs;
     NSString *today = getCurrentDateString();
-    NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
-    if (![[defaults stringForKey:@"oceanCleanedDate"] isEqualToString:today]) {
-        [defaults setObject:today forKey:@"oceanCleanedDate"];
-        [defaults setObject:@[] forKey:@"oceanCleanedFriendsToday"];
-        [defaults setBool:NO forKey:@"oceanLimitReachedToday"];
+    if (![[self userStringForKey:@"oceanCleanedDate"] isEqualToString:today]) {
+        [self setUserObject:today forKey:@"oceanCleanedDate"];
+        [self setUserObject:@[] forKey:@"oceanCleanedFriendsToday"];
+        [self setUserBool:NO forKey:@"oceanLimitReachedToday"];
     }
-    if ([defaults boolForKey:@"oceanLimitReachedToday"]) return;
+    if ([self userBoolForKey:@"oceanLimitReachedToday" defaultValue:NO]) return;
     NSString *timeStamp = [NSString stringWithFormat:@"%ld",(long)[[NSDate date] timeIntervalSince1970]*1000];
     NSString *randNum=[AntForestManager getNumberRandom:15];
     NSString *callbackId = [NSString stringWithFormat:@"rpc_af_silent_ocean_rank_%@.%@", timeStamp, randNum];
@@ -2522,14 +2655,14 @@ static void initDailyTaskCache(void) {
         } else {
             [gLastTaskRightsTimes removeAllObjects];
         }
-        NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
-        NSString *savedDate = [defaults stringForKey:@"vitality_task_cache_date"];
+        AntForestManager *mgr = [AntForestManager sharedInstance];
+        NSString *savedDate = [mgr userStringForKey:@"vitality_task_cache_date"];
         if ([savedDate isEqualToString:today] && !isCrossDay) {
-            NSArray *completed = [defaults objectForKey:@"vitality_daily_completed"];
+            NSArray *completed = [mgr userArrayForKey:@"vitality_daily_completed"];
             gDailyCompletedTasks = [NSMutableSet setWithArray:completed ?: @[]];
-            NSArray *failed = [defaults objectForKey:@"vitality_daily_failed"];
+            NSArray *failed = [mgr userArrayForKey:@"vitality_daily_failed"];
             gDailyFailedTasks = [NSMutableSet setWithArray:failed ?: @[]];
-            if (![defaults boolForKey:@"vitality_failed_reset_v331_leyuan3"]) {
+            if (![mgr userBoolForKey:@"vitality_failed_reset_v331_leyuan3" defaultValue:NO]) {
                 NSMutableSet *keepFailed = [NSMutableSet set];
                 for (NSString *fk in gDailyFailedTasks) {
                     if (![fk containsString:@"LEYUAN"] && ![fk containsString:@"COMMON"] && ![fk containsString:@"GAME"]) {
@@ -2537,11 +2670,10 @@ static void initDailyTaskCache(void) {
                     }
                 }
                 gDailyFailedTasks = keepFailed;
-                [defaults setObject:gDailyFailedTasks.allObjects forKey:@"vitality_daily_failed"];
-                [defaults setBool:YES forKey:@"vitality_failed_reset_v331_leyuan3"];
-                [defaults synchronize];
+                [mgr setUserObject:gDailyFailedTasks.allObjects forKey:@"vitality_daily_failed"];
+                [mgr setUserBool:YES forKey:@"vitality_failed_reset_v331_leyuan3"];
             }
-            if (![defaults boolForKey:@"vitality_failed_reset_v332_farm1"]) {
+            if (![mgr userBoolForKey:@"vitality_failed_reset_v332_farm1" defaultValue:NO]) {
                 NSMutableSet *keepFailedFarm = [NSMutableSet set];
                 for (NSString *fk in gDailyFailedTasks) {
                     if (![fk containsString:@"FARM"] && ![fk containsString:@"ORCHARD"] && ![fk hasPrefix:@"10021:"] && ![fk hasPrefix:@"3646:"] && ![fk hasPrefix:@"BABA_"]) {
@@ -2549,9 +2681,8 @@ static void initDailyTaskCache(void) {
                     }
                 }
                 gDailyFailedTasks = keepFailedFarm;
-                [defaults setObject:gDailyFailedTasks.allObjects forKey:@"vitality_daily_failed"];
-                [defaults setBool:YES forKey:@"vitality_failed_reset_v332_farm1"];
-                [defaults synchronize];
+                [mgr setUserObject:gDailyFailedTasks.allObjects forKey:@"vitality_daily_failed"];
+                [mgr setUserBool:YES forKey:@"vitality_failed_reset_v332_farm1"];
             }
         } else {
             gDailyCompletedTasks = [NSMutableSet set];
@@ -2564,10 +2695,9 @@ static void initDailyTaskCache(void) {
             gCurrentExecutingTaskTitle = nil;
             gCurrentExecutingTaskAwardName = nil;
             gCurrentExecutingTaskIsMultiStage = NO;
-            [defaults setObject:today forKey:@"vitality_task_cache_date"];
-            [defaults setObject:@[] forKey:@"vitality_daily_completed"];
-            [defaults setObject:@[] forKey:@"vitality_daily_failed"];
-            [defaults synchronize];
+            [mgr setUserObject:today forKey:@"vitality_task_cache_date"];
+            [mgr setUserObject:@[] forKey:@"vitality_daily_completed"];
+            [mgr setUserObject:@[] forKey:@"vitality_daily_failed"];
             NSLog(@"[AntForestPort] 日期已跨天（%@），彻底清空任务完成缓存与待执行队列", today);
         }
         if (isCrossDay) {
@@ -2580,11 +2710,10 @@ static void initDailyTaskCache(void) {
 
 static void saveDailyTaskCache(void) {
     if (!gDailyTaskDate.length) return;
-    NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
-    [defaults setObject:gDailyTaskDate forKey:@"vitality_task_cache_date"];
-    [defaults setObject:[gDailyCompletedTasks allObjects] forKey:@"vitality_daily_completed"];
-    [defaults setObject:[gDailyFailedTasks allObjects] forKey:@"vitality_daily_failed"];
-    [defaults synchronize];
+    AntForestManager *mgr = [AntForestManager sharedInstance];
+    [mgr setUserObject:gDailyTaskDate forKey:@"vitality_task_cache_date"];
+    [mgr setUserObject:[gDailyCompletedTasks allObjects] forKey:@"vitality_daily_completed"];
+    [mgr setUserObject:[gDailyFailedTasks allObjects] forKey:@"vitality_daily_failed"];
 }
 
 static BOOL isSafeRewardTask(NSString *taskType, NSString *title) {
@@ -3201,16 +3330,32 @@ static NSMutableSet<NSString *> *sFarmAltAttemptedKeys = nil;
         self.lastPkInteractionTime = [[NSDate date] timeIntervalSince1970];
         return;
     }
+    if (!self.enableGlobalAutomation) return;
+    __weak typeof(self) weakSelf = self;
     
     if ([lowerUrl containsString:@"180020010001293606"] || [lowerUrl containsString:@"monopoly"] || [lowerUrl containsString:@"hsdwy"] || [lowerUrl containsString:@"patrol"] || [lowerUrl containsString:@"guardian"]) {
         if (self.enableAutoPatrolNew) {
-            [self queryMonopolyTaskListWithForce:YES];
-            [self claimAllVisibleMonopolyRewardsOnWebView];
+            [self enqueuePageTaskWithId:@"page_monopoly"
+                                   name:@"保护地页面·任务与领奖"
+                            isBusyBlock:^BOOL { return vitalityTaskRunning; }
+                          minObserveSec:2.5
+                             timeoutSec:45.0
+                             startBlock:^{
+                                 [weakSelf queryMonopolyTaskListWithForce:YES];
+                                 [weakSelf claimAllVisibleMonopolyRewardsOnWebView];
+                             }];
         }
     } else if ([lowerUrl containsString:@"180020010001290531"] || [lowerUrl containsString:@"aifish"] || [lowerUrl containsString:@"antaifish"]) {
         if (self.enableAutoAIFish) {
-            [self queryAIFishTaskListWithForce:YES];
-            [self claimAllVisibleAIFishRewardsOnWebView];
+            [self enqueuePageTaskWithId:@"page_aifish"
+                                   name:@"AI摸鱼页面·任务与领奖"
+                            isBusyBlock:^BOOL { return vitalityTaskRunning; }
+                          minObserveSec:2.5
+                             timeoutSec:45.0
+                             startBlock:^{
+                                 [weakSelf queryAIFishTaskListWithForce:YES];
+                                 [weakSelf claimAllVisibleAIFishRewardsOnWebView];
+                             }];
         }
     } else if ([lowerUrl containsString:@"180020010001291350"] || [lowerUrl containsString:@"goldenbean"]) {
         if (self.enableAutoGoldenBean) {
@@ -3218,8 +3363,15 @@ static NSMutableSet<NSString *> *sFarmAltAttemptedKeys = nil;
         }
     } else if ([lowerUrl containsString:@"180020010001263018"] || [lowerUrl containsString:@"farm"] || [lowerUrl containsString:@"orchard"]) {
         if (self.enableAutoFarmTasks) {
-            [self queryFarmTaskListWithForce:YES];
-            [self claimAllVisibleFarmRewardsOnWebView];
+            [self enqueuePageTaskWithId:@"page_farm"
+                                   name:@"芭芭农场页面·任务与领奖"
+                            isBusyBlock:^BOOL { return vitalityTaskRunning; }
+                          minObserveSec:2.5
+                             timeoutSec:50.0
+                             startBlock:^{
+                                 [weakSelf queryFarmTaskListWithForce:YES];
+                                 [weakSelf claimAllVisibleFarmRewardsOnWebView];
+                             }];
         }
         if (self.enableAutoGoldenBean) {
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
@@ -3228,12 +3380,26 @@ static NSMutableSet<NSString *> *sFarmAltAttemptedKeys = nil;
         }
     } else if ([lowerUrl containsString:@"2021003115672468"] || [lowerUrl containsString:@"ocean"]) {
         if (self.enableAutoOceanTasks) {
-            [self queryOceanTaskListWithForce:YES];
+            [self enqueuePageTaskWithId:@"page_ocean_tasks"
+                                   name:@"神奇海洋页面·任务列表"
+                            isBusyBlock:^BOOL { return vitalityTaskRunning; }
+                          minObserveSec:2.5
+                             timeoutSec:50.0
+                             startBlock:^{
+                                 [weakSelf queryOceanTaskListWithForce:YES];
+                             }];
         }
     } else if (([lowerUrl containsString:@"180020010001247580"] && [lowerUrl containsString:@"home.html"]) || [lowerUrl containsString:@"vitality"] || [lowerUrl containsString:@"reward"]) {
         if (self.enableAutoRewardTasks) {
-            [self queryVitalityTaskListWithForce:YES];
-            [self claimAllVisibleRewardTaskRewardsOnWebView];
+            [self enqueuePageTaskWithId:@"page_vitality"
+                                   name:@"领奖励页面·任务与签到"
+                            isBusyBlock:^BOOL { return vitalityTaskRunning || sVitalityRefreshPending; }
+                          minObserveSec:2.5
+                             timeoutSec:60.0
+                             startBlock:^{
+                                 [weakSelf queryVitalityTaskListWithForce:YES];
+                                 [weakSelf claimAllVisibleRewardTaskRewardsOnWebView];
+                             }];
         }
     }
 }
@@ -3280,6 +3446,7 @@ static NSMutableSet<NSString *> *sFarmAltAttemptedKeys = nil;
 }
 
 -(void)queryVitalityTaskListWithForce:(BOOL)force {
+    if (!self.enableGlobalAutomation) return;
     BOOL isWithinActive = isWithinTaskActiveHours();
     BOOL isSignedToday = NO;
     initDailyTaskCache();
@@ -3391,7 +3558,7 @@ static NSString *sNormalDrawActivityId = nil;
 static NSString *sActivityDrawActivityId = nil;
 
 -(void)queryLotteryTaskListWithForce:(BOOL)force {
-    if (!isWithinTaskActiveHours()) return;
+    if (!self.enableGlobalAutomation || !isWithinTaskActiveHours()) return;
     if (!self.enableAutoRewardTasks) return;
     PSDJsBridge *bridge = self.lotteryBridge ?: self.rewardTaskBridge ?: self.jsBridge;
     if (!bridge) {
@@ -3435,16 +3602,14 @@ static NSString *sActivityDrawActivityId = nil;
 }
 
 -(void)queryMonopolyTaskListWithForce:(BOOL)force {
-    if (!isWithinTaskActiveHours()) return;
+    if (!self.enableGlobalAutomation || !isWithinTaskActiveHours()) return;
     if (!self.enableAutoPatrolNew) return;
     PSDJsBridge *bridge = self.monopolyBridge ?: self.jsBridge;
     if (!bridge) return;
     initDailyTaskCache();
     
-    static NSTimeInterval lastQueryMonopolyTime = 0;
+    if (!force && !afThrottleReady(@"queryMonopolyTaskList", 2.0)) return;
     NSTimeInterval now = [[NSDate date] timeIntervalSince1970];
-    if (!force && (now - lastQueryMonopolyTime < 2.0)) return;
-    lastQueryMonopolyTime = now;
     
     sLastQueriedSceneCode = @"ANTFOREST_MONOPOLY_TASK_HSDWY";
     [self notifyActiveH5PageToRefresh];
@@ -3452,7 +3617,7 @@ static NSString *sActivityDrawActivityId = nil;
     NSString *timeStamp = [NSString stringWithFormat:@"%ld",(long)[[NSDate date] timeIntervalSince1970]*1000];
     NSString *monopolyScene = @"ANTFOREST_MONOPOLY_TASK_HSDWY";
     NSString *urlMonopoly = self.monopolyH5Url ?: [self effectiveUrlForBridge:bridge] ?: [self effectiveUrlForSceneCode:monopolyScene];
-    NSString *savedRegion = [[NSUserDefaults standardUserDefaults] stringForKey:@"lastMonopolyRegionCode"];
+    NSString *savedRegion = [self userStringForKey:@"lastMonopolyRegionCode"];
     NSMutableArray<NSString *> *regions = [NSMutableArray array];
     if (savedRegion.length) [regions addObject:savedRegion];
     if (![regions containsObject:@"yushudongzhongbaohudi"]) [regions addObject:@"yushudongzhongbaohudi"];
@@ -3494,7 +3659,7 @@ static NSString *sOceanQuizCompletedDate = nil;
 }
 
 -(void)queryOceanTaskListWithForce:(BOOL)force {
-    if (!isWithinTaskActiveHours()) return;
+    if (!self.enableGlobalAutomation || !isWithinTaskActiveHours()) return;
     if (!self.enableAutoOceanTasks) return;
     PSDJsBridge *bridge = self.oceanBridge ?: self.jsBridge;
     if (!bridge) return;
@@ -3556,7 +3721,7 @@ static NSTimeInterval sOceanQuizSubmitPendingAt = 0;
 static NSTimeInterval sLastOceanSeaAreaDetailTime = 0;
 
 -(void)triggerOceanDailyQuizWithForce:(BOOL)force {
-    if (!self.enableAutoOceanTasks || !isWithinTaskActiveHours()) return;
+    if (!self.enableGlobalAutomation || !self.enableAutoOceanTasks || !isWithinTaskActiveHours()) return;
     PSDJsBridge *bridge = self.oceanBridge ?: self.jsBridge;
     if (!bridge) return;
     static NSTimeInterval sLastOceanQuizQueryTime = 0;
@@ -3601,6 +3766,7 @@ static NSTimeInterval sLastOceanSeaAreaDetailTime = 0;
 }
 
 -(void)handleOceanQuizAndCombineResponse:(id)args respId:(NSString *)respId {
+    if (!self.enableGlobalAutomation || (!self.enableAutoOceanTasks && !self.enableCleanOcean)) return;
     if (![args isKindOfClass:NSDictionary.class]) return;
     NSDictionary *data = [args[@"resData"] isKindOfClass:NSDictionary.class] ? args[@"resData"] : args;
     if (![data isKindOfClass:NSDictionary.class]) return;
@@ -3844,7 +4010,7 @@ static NSString *sLastQueriedSceneCode = nil;
 }
 
 -(void)queryAIFishTaskListWithForce:(BOOL)force {
-    if (!isWithinTaskActiveHours()) return;
+    if (!self.enableGlobalAutomation || !isWithinTaskActiveHours()) return;
     if (!self.enableAutoAIFish) return;
     PSDJsBridge *bridge = self.aiFishBridge ?: self.rewardTaskBridge ?: self.jsBridge;
     if (!bridge) return;
@@ -3898,9 +4064,15 @@ static NSString *sLastQueriedSceneCode = nil;
 }
 
 static NSString *sDodoCollectDoneDate = nil;
+static NSString *sLastKnownDodoBookId = nil;
+static NSMutableDictionary<NSString *, NSNumber *> *sDodoScratchAttemptAt = nil;
+static NSMutableSet<NSString *> *sDodoScratchedDoneIds = nil;
+static NSString *sDodoScratchStateDay = nil;
+static NSMutableDictionary<NSString *, NSDictionary *> *sDodoPendingScratchMap = nil;
+static NSMutableArray<NSDictionary *> *sDodoPendingScratchQueue = nil;
 
 -(void)queryDodoTaskListWithForce:(BOOL)force {
-    if (!isWithinTaskActiveHours()) return;
+    if (!self.enableGlobalAutomation || !isWithinTaskActiveHours()) return;
     if (!self.enableAutoDodoTasks) return;
     PSDJsBridge *bridge = self.dodoBridge ?: self.rewardTaskBridge ?: self.jsBridge;
     if (!bridge) return;
@@ -3953,7 +4125,7 @@ static NSInteger sPendingEnergyRainSum = 0;
 static NSString *sPendingEnergyRainGrantName = nil;
 
 -(void)runBackgroundEnergyRainWithForce:(BOOL)force {
-    if (!self.enableAutoRain || !isWithinTaskActiveHours()) return;
+    if (!self.enableGlobalAutomation || !self.enableAutoRain || !isWithinTaskActiveHours()) return;
     PSDJsBridge *bridge = self.jsBridge;
     if (!bridge) return;
     NSString *today = getCurrentDateString();
@@ -3972,7 +4144,7 @@ static NSString *sPendingEnergyRainGrantName = nil;
 }
 
 -(void)handleEnergyRainRpcResponse:(id)args respId:(NSString *)respId {
-    if (!self.enableAutoRain || ![args isKindOfClass:NSDictionary.class]) return;
+    if (!self.enableGlobalAutomation || !self.enableAutoRain || ![args isKindOfClass:NSDictionary.class]) return;
     NSDictionary *data = [args[@"resData"] isKindOfClass:NSDictionary.class] ? args[@"resData"] : args;
     if (![data isKindOfClass:NSDictionary.class]) return;
     PSDJsBridge *bridge = self.jsBridge;
@@ -4127,7 +4299,7 @@ static BOOL sWhackMoleSettlePending = NO;
 static BOOL sWhackMoleInProgress = NO;
 
 -(void)runBackgroundWhackMoleWithForce:(BOOL)force {
-    if (!self.enableAutoEarn || !isWithinTaskActiveHours()) return;
+    if (!self.enableGlobalAutomation || !self.enableAutoEarn || !isWithinTaskActiveHours()) return;
     PSDJsBridge *bridge = self.jsBridge;
     if (!bridge) return;
     NSString *today = getCurrentDateString();
@@ -4147,7 +4319,7 @@ static BOOL sWhackMoleInProgress = NO;
 }
 
 -(void)handleWhackMoleRpcResponse:(id)args respId:(NSString *)respId {
-    if (!self.enableAutoEarn || ![args isKindOfClass:NSDictionary.class]) return;
+    if (!self.enableGlobalAutomation || !self.enableAutoEarn || ![args isKindOfClass:NSDictionary.class]) return;
     NSDictionary *data = [args[@"resData"] isKindOfClass:NSDictionary.class] ? args[@"resData"] : args;
     if (![data isKindOfClass:NSDictionary.class]) return;
     NSString *today = getCurrentDateString();
@@ -4333,12 +4505,12 @@ static NSString *extractEcoLifeImageIdFromUrl(NSString *urlStr) {
 }
 
 -(void)runBackgroundEcoLifeWithForce:(BOOL)force {
-    if (!self.enableAutoEcoLife || !isWithinTaskActiveHours() || isForestFriendRestricted()) return;
+    if (!self.enableGlobalAutomation || !self.enableAutoEcoLife || !isWithinTaskActiveHours() || isForestFriendRestricted()) return;
     PSDJsBridge *bridge = self.jsBridge;
     if (!bridge) return;
     NSString *today = getCurrentDateString();
     if (!sEcoLifeDoneDate.length) {
-        sEcoLifeDoneDate = [[NSUserDefaults standardUserDefaults] stringForKey:@"ecoLifeDoneDate"];
+        sEcoLifeDoneDate = [self userStringForKey:@"ecoLifeDoneDate"];
     }
     if ([sEcoLifeDoneDate isEqualToString:today]) return;
     NSTimeInterval now = [[NSDate date] timeIntervalSince1970];
@@ -4377,19 +4549,17 @@ static NSString *extractEcoLifeImageIdFromUrl(NSString *urlStr) {
         NSString *beforeId = extractEcoLifeImageIdFromUrl(beforeUrl);
         NSString *afterId = extractEcoLifeImageIdFromUrl(afterUrl);
         if (beforeId.length && afterId.length) {
-            NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
-            NSString *oldBefore = [defaults stringForKey:@"ecoLifeDishBeforeImageId"];
-            NSString *oldAfter = [defaults stringForKey:@"ecoLifeDishAfterImageId"];
+            NSString *oldBefore = [self userStringForKey:@"ecoLifeDishBeforeImageId"];
+            NSString *oldAfter = [self userStringForKey:@"ecoLifeDishAfterImageId"];
             if (![oldBefore isEqualToString:beforeId] || ![oldAfter isEqualToString:afterId]) {
-                [defaults setObject:beforeId forKey:@"ecoLifeDishBeforeImageId"];
-                [defaults setObject:afterId forKey:@"ecoLifeDishAfterImageId"];
-                [defaults synchronize];
+                [self setUserObject:beforeId forKey:@"ecoLifeDishBeforeImageId"];
+                [self setUserObject:afterId forKey:@"ecoLifeDishAfterImageId"];
                 [self recordStage:@"光盘行动：已自动捕获并缓存餐前/餐后照片ID，后续每日将自动打卡"];
             }
         }
     }
     
-    if (!self.enableAutoEcoLife) return;
+    if (!self.enableGlobalAutomation || !self.enableAutoEcoLife) return;
     
     // 1. queryHomePage 回包：检查是否已开通绿色行动，再做日常绿色打卡 + 光盘查询
     if ([respId containsString:@"rpc_ecolife_home_"] || (sEcoLifeHomePending && innerData && (innerData[@"actionListVO"] != nil || innerData[@"openStatus"] != nil))) {
@@ -4486,16 +4656,15 @@ static NSString *extractEcoLifeImageIdFromUrl(NSString *urlStr) {
         if ([status isEqualToString:@"SUCCESS"]) {
             sEcoLifeInProgress = NO;
             sEcoLifeDoneDate = today;
-            [[NSUserDefaults standardUserDefaults] setObject:today forKey:@"ecoLifeDoneDate"];
+            [self setUserObject:today forKey:@"ecoLifeDoneDate"];
             if (![sEcoLifeAlreadyDoneLoggedDate isEqualToString:today]) {
                 sEcoLifeAlreadyDoneLoggedDate = today;
                 [self recordStage:@"光盘行动：今日已完成光盘打卡"];
             }
             return;
         }
-        NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
-        NSString *beforeId = [defaults stringForKey:@"ecoLifeDishBeforeImageId"];
-        NSString *afterId = [defaults stringForKey:@"ecoLifeDishAfterImageId"];
+        NSString *beforeId = [self userStringForKey:@"ecoLifeDishBeforeImageId"];
+        NSString *afterId = [self userStringForKey:@"ecoLifeDishAfterImageId"];
         if (!beforeId.length || !afterId.length) {
             sEcoLifeInProgress = NO;
             if (![sEcoLifeNoPhotoLoggedDate isEqualToString:today]) {
@@ -4518,7 +4687,7 @@ static NSString *extractEcoLifeImageIdFromUrl(NSString *urlStr) {
             [self recordStage:@"光盘行动：餐前照片提交未成功，已中止本轮"];
             return;
         }
-        NSString *afterId = [[NSUserDefaults standardUserDefaults] stringForKey:@"ecoLifeDishAfterImageId"];
+        NSString *afterId = [self userStringForKey:@"ecoLifeDishAfterImageId"];
         NSString *dayPoint = sEcoLifeDayPoint.length ? sEcoLifeDayPoint : today;
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.8 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
             [self sendEcoLifeUploadDishImage:@"AFTER_MEALS" imageId:afterId dayPoint:dayPoint];
@@ -4553,7 +4722,7 @@ static NSString *extractEcoLifeImageIdFromUrl(NSString *urlStr) {
         sEcoLifeInProgress = NO;
         if (isOk) {
             sEcoLifeDoneDate = today;
-            [[NSUserDefaults standardUserDefaults] setObject:today forKey:@"ecoLifeDoneDate"];
+            [self setUserObject:today forKey:@"ecoLifeDoneDate"];
             NSString *toastMsg = [innerData[@"toastMsg"] isKindOfClass:NSString.class] ? innerData[@"toastMsg"] : @"打卡成功";
             [self recordStage:[NSString stringWithFormat:@"光盘行动：后台自动打卡完成（%@）", toastMsg]];
         } else {
@@ -4569,7 +4738,7 @@ static NSString *extractEcoLifeImageIdFromUrl(NSString *urlStr) {
 }
 
 -(void)queryLeyuanTaskListWithForce:(BOOL)force {
-    if (!isWithinTaskActiveHours()) return;
+    if (!self.enableGlobalAutomation || !isWithinTaskActiveHours()) return;
     if (!self.enableAutoRewardTasks) return;
     PSDJsBridge *bridge = self.rewardTaskBridge ?: self.jsBridge;
     if (!bridge) return;
@@ -4718,7 +4887,7 @@ static NSDictionary *afFindNestedDictForKey(id obj, NSString *targetKey, int dep
 }
 
 -(void)triggerGameCenterExtrasForScene:(NSString *)sceneId {
-    if (!sceneId.length || !isWithinTaskActiveHours()) return;
+    if (!self.enableGlobalAutomation || !sceneId.length || !isWithinTaskActiveHours()) return;
     BOOL isOrchard = [sceneId isEqualToString:@"ORCHARD"];
     if (isOrchard ? !self.enableAutoFarmTasks : !self.enableAutoRewardTasks) return;
     PSDJsBridge *bridge = isOrchard ? (self.farmBridge ?: self.jsBridge) : (self.rewardTaskBridge ?: self.jsBridge);
@@ -4805,7 +4974,7 @@ static NSDictionary *afFindNestedDictForKey(id obj, NSString *targetKey, int dep
 }
 
 -(void)handleGameCenterExtrasResponse:(NSDictionary *)dict respId:(NSString *)respId {
-    if (![dict isKindOfClass:NSDictionary.class]) return;
+    if (!self.enableGlobalAutomation || ![dict isKindOfClass:NSDictionary.class]) return;
     NSTimeInterval nowGc = [[NSDate date] timeIntervalSince1970];
     BOOL isOrchard = [respId containsString:@"_ORCHARD_"] ||
                      (!respId.length && [sLastGameCenterExtrasScene isEqualToString:@"ORCHARD"] && (nowGc - sLastGameCenterExtrasAt < 18.0));
@@ -4953,7 +5122,7 @@ static NSTimeInterval sPvpRewardCheckPendingAt = 0;
 static NSTimeInterval sLastPvpRewardClaimAt = 0;
 
 -(void)runBackgroundPvpRewardCheckWithForce:(BOOL)force {
-    if (!self.enableAutoRewardTasks || !isWithinTaskActiveHours()) return;
+    if (!self.enableGlobalAutomation || !self.enableAutoRewardTasks || !isWithinTaskActiveHours()) return;
     PSDJsBridge *bridge = self.jsBridge;
     if (!bridge) return;
     static NSTimeInterval sLastPvpCheckTime = 0;
@@ -4979,7 +5148,7 @@ static NSTimeInterval sLastPvpRewardClaimAt = 0;
 }
 
 -(void)handlePvpRewardResponse:(NSDictionary *)resData {
-    if (!self.enableAutoRewardTasks || ![resData isKindOfClass:NSDictionary.class]) return;
+    if (!self.enableGlobalAutomation || !self.enableAutoRewardTasks || ![resData isKindOfClass:NSDictionary.class]) return;
     // A. receivePvpRewards 回包：记录领取到的 1V1 奖励
     NSArray *receivedRewards = [resData[@"receivedRewards"] isKindOfClass:NSArray.class] ? resData[@"receivedRewards"] : nil;
     if (receivedRewards.count > 0) {
@@ -5030,7 +5199,7 @@ static NSTimeInterval sLastPvpRewardClaimAt = 0;
 }
 
 -(void)queryFarmTaskListWithForce:(BOOL)force {
-    if (!isWithinTaskActiveHours()) return;
+    if (!self.enableGlobalAutomation || !isWithinTaskActiveHours()) return;
     if (!self.enableAutoFarmTasks) return;
     PSDJsBridge *bridge = self.farmBridge ?: self.jsBridge;
     if (!bridge) return;
@@ -5145,6 +5314,7 @@ static NSTimeInterval sLastPvpRewardClaimAt = 0;
 }
 
 -(void)signVitalityTask:(NSString *)signId sceneCode:(NSString *)sceneCode {
+    if (!self.enableGlobalAutomation) return;
     [self probeAndRestoreBridges];
     if (!self.rewardTaskBridge && self.jsBridge) {
         self.rewardTaskBridge = self.jsBridge;
@@ -5155,7 +5325,7 @@ static NSTimeInterval sLastPvpRewardClaimAt = 0;
     
     self.lastRpcOperationType = @"com.alipay.antiep.sign";
     
-    NSString *effectiveUid = self.myUserId.length ? self.myUserId : ([[NSUserDefaults standardUserDefaults] stringForKey:@"lastKnownUserId"] ?: @"");
+    NSString *effectiveUid = self.myUserId.length ? self.myUserId : ([self userStringForKey:@"lastKnownUserId"] ?: @"");
     NSString *timeStamp = [NSString stringWithFormat:@"%ld",(long)[[NSDate date] timeIntervalSince1970]*1000];
     NSString *randNum = [AntForestManager getNumberRandom:15];
     
@@ -5749,7 +5919,7 @@ static NSString *afUrlEncodeQueryComponent(NSString *str) {
 }
 
 -(void)handleThirdPartyCallAppSchemaResponse:(NSDictionary *)dict respId:(NSString *)respId {
-    if (![dict isKindOfClass:NSDictionary.class]) return;
+    if (!self.enableGlobalAutomation || ![dict isKindOfClass:NSDictionary.class]) return;
     NSMutableDictionary *ctx = nil;
     NSTimeInterval nowS = [[NSDate date] timeIntervalSince1970];
     @synchronized(self) {
@@ -5819,7 +5989,7 @@ static NSString *afUrlEncodeQueryComponent(NSString *str) {
 }
 
 -(void)handleGameComponentPrizeResponse:(NSDictionary *)dict respId:(NSString *)respId {
-    if (![dict isKindOfClass:NSDictionary.class]) return;
+    if (!self.enableGlobalAutomation || ![dict isKindOfClass:NSDictionary.class]) return;
     PSDJsBridge *bridge = self.farmBridge ?: self.rewardTaskBridge ?: self.jsBridge;
     if (!bridge) return;
     NSDictionary *resData = [dict[@"resData"] isKindOfClass:NSDictionary.class] ? dict[@"resData"] : dict;
@@ -5893,7 +6063,9 @@ static NSString *afUrlEncodeQueryComponent(NSString *str) {
                 NSString *prizeName = [prize[@"prizeName"] isKindOfClass:NSString.class] ? prize[@"prizeName"] : @"固定奖励";
                 claimed++;
                 double fireAt = claimed * 0.45;
+                NSUInteger gcEpoch = self.accountEpoch;
                 dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(fireAt * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                    if (!self.enableGlobalAutomation || self.accountEpoch != gcEpoch) return;
                     NSString *ts = [NSString stringWithFormat:@"%ld", (long)([[NSDate date] timeIntervalSince1970] * 1000)];
                     NSDictionary *payload = @{
                         @"handlerName": @"rpc",
@@ -5962,7 +6134,7 @@ static NSString *afUrlEncodeQueryComponent(NSString *str) {
             NSString *argOrchardDrawFinish = [NSString stringWithFormat:@"[{\"handlerName\":\"rpc\",\"data\":{\"operationType\":\"com.alipay.antieptask.finishTaskantorchard\",\"showError\":false,\"showLoading\":false,\"requestData\":[{\"outBizNo\":\"%@\",\"sceneCode\":\"%@\",\"source\":\"antorchard\",\"taskType\":\"%@\"}],\"getResponse\":true},\"callbackId\":\"rpc_%@.%@\"}]", outBizNo, scene, taskType, timeStamp, randNum];
             [self safeFlushBridge:bridge message:argOrchardDrawFinish url:url];
         } else {
-            NSString *effectiveUid = self.myUserId.length ? self.myUserId : ([[NSUserDefaults standardUserDefaults] stringForKey:@"lastKnownUserId"] ?: @"");
+            NSString *effectiveUid = self.myUserId.length ? self.myUserId : ([self userStringForKey:@"lastKnownUserId"] ?: @"");
             NSString *farmOutBiz = [NSString stringWithFormat:@"%@%@", effectiveUid, timeStamp];
             NSString *argOrchardFinish = [NSString stringWithFormat:@"[{\"handlerName\":\"rpc\",\"data\":{\"operationType\":\"com.alipay.antiep.finishTask\",\"showError\":false,\"showLoading\":false,\"requestData\":[{\"outBizNo\":\"%@\",\"requestType\":\"NORMAL\",\"sceneCode\":\"%@\",\"source\":\"ANTFARM_ORCHARD\",\"taskType\":\"%@\",\"userId\":\"%@\",\"version\":\"20250812.01\"}],\"getResponse\":true},\"callbackId\":\"rpc_%@.%@\"}]", farmOutBiz, scene, taskType, effectiveUid, timeStamp, randNum];
             [self safeFlushBridge:bridge message:argOrchardFinish url:url];
@@ -6240,6 +6412,15 @@ static void silentlyPrefetchTaskUrl(NSString *jumpUrl) {
 - (void)executeNextVitalityTask {
     dispatch_async(dispatch_get_main_queue(), ^{
         @try {
+            if (!self.enableGlobalAutomation) {
+                @synchronized(self) {
+                    [vitalityTaskQueue removeAllObjects];
+                    vitalityTaskRunning = NO;
+                    gCurrentExecutingTaskKey = nil;
+                    gCurrentExecutingTaskIsMultiStage = NO;
+                }
+                return;
+            }
             if (!isWithinTaskActiveHours()) {
                 // 凌晨 00:00 ~ 07:00 期间：仅允许执行每日签到（action == sign），常规做任务坚决挂起等待早7点
                 NSDictionary *headItem = nil;
@@ -7069,6 +7250,7 @@ static NSInteger extractTaskBrowseSeconds(NSDictionary *baseInfo, NSDictionary *
 }
 
 -(void)handleVitalityTaskListResponse:(id)args {
+    if (!self.enableGlobalAutomation) return;
     if ((!self.enableAutoRewardTasks && !self.enableAutoOceanTasks && !self.enableAutoAIFish && !self.enableAutoDodoTasks && !self.enableAutoFarmTasks && !self.enableAutoPatrolNew) || ![args isKindOfClass:NSDictionary.class]) return;
     if ([AntForestManager isManorResponse:args]) return;
     @try {
@@ -7115,13 +7297,7 @@ static NSInteger extractTaskBrowseSeconds(NSDictionary *baseInfo, NSDictionary *
         if (!dodoInner && (data[@"energyGram"] != nil || data[@"curCollection"] != nil || [dodoRespId hasPrefix:@"rpc_af_dodo_scratch_"] || [opType containsString:@"antdodo.rpc.h5.scratchCard"])) {
             dodoInner = data;
         }
-        if (dodoInner && self.enableAutoDodoTasks && isWithinTaskActiveHours()) {
-            static NSString *sLastKnownDodoBookId = nil;
-            static NSMutableDictionary<NSString *, NSNumber *> *sDodoScratchAttemptAt = nil;
-            static NSMutableSet<NSString *> *sDodoScratchedDoneIds = nil;
-            static NSString *sDodoScratchStateDay = nil;
-            static NSMutableDictionary<NSString *, NSDictionary *> *sDodoPendingScratchMap = nil;
-            static NSMutableArray<NSDictionary *> *sDodoPendingScratchQueue = nil;
+        if (dodoInner && self.enableGlobalAutomation && self.enableAutoDodoTasks && isWithinTaskActiveHours()) {
             NSString *dodoToday = getCurrentDateString();
             @synchronized(self) {
                 if (!sDodoScratchAttemptAt || ![sDodoScratchStateDay isEqualToString:dodoToday]) {
@@ -7190,12 +7366,10 @@ static NSInteger extractTaskBrowseSeconds(NSDictionary *baseInfo, NSDictionary *
                     sHasPerformedWorkInCurrentVitalityRound = YES;
                     if (energyGram > 0) {
                         [self checkAndResetTodayEnergyIfNeeded];
-                        NSUserDefaults *defaultsE = NSUserDefaults.standardUserDefaults;
                         self.totalCollectedEnergy += energyGram;
                         self.todayCollectedEnergy += energyGram;
-                        [defaultsE setInteger:self.totalCollectedEnergy forKey:@"totalCollectedEnergy"];
-                        [defaultsE setInteger:self.todayCollectedEnergy forKey:@"todayCollectedEnergy"];
-                        [defaultsE synchronize];
+                        [self setUserInteger:self.totalCollectedEnergy forKey:@"totalCollectedEnergy"];
+                        [self setUserInteger:self.todayCollectedEnergy forKey:@"todayCollectedEnergy"];
                         [self recordStage:[NSString stringWithFormat:@"神奇物种：刮刮卡【%@】获得 %ldg 能量（今日累计 %ldg）", cardName, (long)energyGram, (long)self.todayCollectedEnergy]];
                     } else {
                         [self recordStage:[NSString stringWithFormat:@"神奇物种：刮刮卡【%@】已刮开", cardName]];
@@ -7430,7 +7604,7 @@ static NSInteger extractTaskBrowseSeconds(NSDictionary *baseInfo, NSDictionary *
                 detectedRegion = data[@"regionInfo"][@"regionCode"];
             }
             if (detectedRegion.length) {
-                [[NSUserDefaults standardUserDefaults] setObject:detectedRegion forKey:@"lastMonopolyRegionCode"];
+                [self setUserObject:detectedRegion forKey:@"lastMonopolyRegionCode"];
             }
             PSDJsBridge *monoBridge = self.monopolyBridge ?: self.jsBridge;
             NSString *monoUrl = self.monopolyH5Url ?: [self effectiveUrlForBridge:monoBridge] ?: @"https://render.alipay.com/p/yuyan/180020010001247580/home.html";
@@ -8654,6 +8828,7 @@ static NSInteger extractTaskBrowseSeconds(NSDictionary *baseInfo, NSDictionary *
 }
 
 -(void)handleOceanTaskListResponse:(id)args {
+    if (!self.enableGlobalAutomation || !self.enableAutoOceanTasks) return;
     if (![args isKindOfClass:NSDictionary.class]) return;
     @try {
         initDailyTaskCache();
@@ -9219,10 +9394,10 @@ static NSInteger extractTaskBrowseSeconds(NSDictionary *baseInfo, NSDictionary *
 }
 
 - (void)signManorDaily {
-    if (!self.enableAutoManor || isManorRiskRestricted()) return;
+    if (!self.enableGlobalAutomation || !self.enableAutoManor || isManorRiskRestricted()) return;
     
     NSString *today = getCurrentDateString();
-    NSString *lastSignDate = [[NSUserDefaults standardUserDefaults] stringForKey:@"lastManorSignDate"];
+    NSString *lastSignDate = [self userStringForKey:@"lastManorSignDate"];
     if ([lastSignDate isEqualToString:today]) {
         return;
     }
@@ -9411,15 +9586,15 @@ static NSInteger extractTaskBrowseSeconds(NSDictionary *baseInfo, NSDictionary *
      "}catch(e){console.error(e);}})();"];
     
     NSString *today = getCurrentDateString();
-    [[NSUserDefaults standardUserDefaults] setObject:today forKey:@"lastManorAnswerDate"];
+    [self setUserObject:today forKey:@"lastManorAnswerDate"];
     [self recordStage:@"蚂蚁庄园：庄园小课堂答题已提交（稳拿 180g 饲料）"];
 }
 
 - (void)answerManorClassroomQuestion {
-    if (!self.enableAutoManor) return;
+    if (!self.enableGlobalAutomation || !self.enableAutoManor) return;
     
     NSString *today = getCurrentDateString();
-    NSString *lastAnswerDate = [[NSUserDefaults standardUserDefaults] stringForKey:@"lastManorAnswerDate"];
+    NSString *lastAnswerDate = [self userStringForKey:@"lastManorAnswerDate"];
     if ([lastAnswerDate isEqualToString:today]) {
         return;
     }
@@ -9546,7 +9721,7 @@ static NSInteger extractTaskBrowseSeconds(NSDictionary *baseInfo, NSDictionary *
 }
 
 - (void)queryManorFarmTasksWithForce:(BOOL)force {
-    if (!isWithinTaskActiveHours()) return;
+    if (!self.enableGlobalAutomation || !isWithinTaskActiveHours()) return;
     if (!self.enableAutoManor || isManorRiskRestricted()) return;
     NSTimeInterval now = [[NSDate date] timeIntervalSince1970];
     NSTimeInterval minTaskGap = (self.collectSpeedMode == 2) ? 180.0 : ((self.collectSpeedMode == 1) ? 300.0 : 480.0);
@@ -9554,6 +9729,7 @@ static NSInteger extractTaskBrowseSeconds(NSDictionary *baseInfo, NSDictionary *
     PSDJsBridge *bridge = (self.manorBridge && self.manorBridge != self.jsBridge) ? self.manorBridge : self.jsBridge;
     if (!bridge) return;
     sLastManorTaskQueryAt = now;
+    sManorActionInFlightUntil = MAX(sManorActionInFlightUntil, now + 2.5);
     NSString *timeStamp = [NSString stringWithFormat:@"%ld", (long)(now * 1000)];
     NSString *randNum = [AntForestManager getNumberRandom:15];
     NSString *url = (bridge == self.manorBridge && self.manorH5Url.length) ? self.manorH5Url : ([self effectiveUrlForBridge:bridge] ?: @"https://render.alipay.com/p/yuyan/180020010001247580/home.html");
@@ -9562,10 +9738,11 @@ static NSInteger extractTaskBrowseSeconds(NSDictionary *baseInfo, NSDictionary *
 }
 
 - (void)doManorFarmTaskWithBizKey:(NSString *)bizKey {
-    if (!self.enableAutoManor || isManorRiskRestricted() || !bizKey.length) return;
+    if (!self.enableGlobalAutomation || !self.enableAutoManor || isManorRiskRestricted() || !bizKey.length) return;
     PSDJsBridge *bridge = (self.manorBridge && self.manorBridge != self.jsBridge) ? self.manorBridge : self.jsBridge;
     if (!bridge) return;
     NSTimeInterval now = [[NSDate date] timeIntervalSince1970];
+    sManorActionInFlightUntil = MAX(sManorActionInFlightUntil, now + 2.5);
     NSString *timeStamp = [NSString stringWithFormat:@"%ld", (long)(now * 1000)];
     NSString *randNum = [AntForestManager getNumberRandom:15];
     NSString *url = (bridge == self.manorBridge && self.manorH5Url.length) ? self.manorH5Url : ([self effectiveUrlForBridge:bridge] ?: @"https://render.alipay.com/p/yuyan/180020010001247580/home.html");
@@ -9574,10 +9751,11 @@ static NSInteger extractTaskBrowseSeconds(NSDictionary *baseInfo, NSDictionary *
 }
 
 - (void)receiveManorFarmTaskAwardWithTaskId:(NSString *)taskId title:(NSString *)title {
-    if (!self.enableAutoManor || isManorRiskRestricted() || !taskId.length) return;
+    if (!self.enableGlobalAutomation || !self.enableAutoManor || isManorRiskRestricted() || !taskId.length) return;
     PSDJsBridge *bridge = (self.manorBridge && self.manorBridge != self.jsBridge) ? self.manorBridge : self.jsBridge;
     if (!bridge) return;
     NSTimeInterval now = [[NSDate date] timeIntervalSince1970];
+    sManorActionInFlightUntil = MAX(sManorActionInFlightUntil, now + 2.5);
     NSString *timeStamp = [NSString stringWithFormat:@"%ld", (long)(now * 1000)];
     NSString *randNum = [AntForestManager getNumberRandom:15];
     NSString *url = (bridge == self.manorBridge && self.manorH5Url.length) ? self.manorH5Url : ([self effectiveUrlForBridge:bridge] ?: @"https://render.alipay.com/p/yuyan/180020010001247580/home.html");
@@ -9587,13 +9765,11 @@ static NSInteger extractTaskBrowseSeconds(NSDictionary *baseInfo, NSDictionary *
 }
 
 - (void)handleManorTaskList:(NSArray *)taskList {
-    if (!isWithinTaskActiveHours()) return;
+    if (!self.enableGlobalAutomation || !isWithinTaskActiveHours()) return;
     if (!self.enableAutoManor || !taskList.count) return;
     
-    static NSTimeInterval lastProcessTime = 0;
-    NSTimeInterval now = [[NSDate date] timeIntervalSince1970];
-    if (now - lastProcessTime < 4.0) return;
-    lastProcessTime = now;
+    if (!afThrottleReady(@"manorHandleTaskList", 4.0)) return;
+    sManorActionInFlightUntil = MAX(sManorActionInFlightUntil, [[NSDate date] timeIntervalSince1970] + 3.0);
     
     initDailyTaskCache();
     
@@ -9618,7 +9794,7 @@ static NSInteger extractTaskBrowseSeconds(NSDictionary *baseInfo, NSDictionary *
             manorDoneCount++;
             if ([bizKey isEqualToString:@"ANSWER"]) {
                 NSString *today = getCurrentDateString();
-                [[NSUserDefaults standardUserDefaults] setObject:today forKey:@"lastManorAnswerDate"];
+                [self setUserObject:today forKey:@"lastManorAnswerDate"];
             }
             continue;
         }
@@ -9653,10 +9829,13 @@ static NSInteger extractTaskBrowseSeconds(NSDictionary *baseInfo, NSDictionary *
         if ([status isEqualToString:@"TODO"]) {
             if ([bizKey isEqualToString:@"ANSWER"]) {
                 NSString *today = getCurrentDateString();
-                NSString *lastAnswerDate = [[NSUserDefaults standardUserDefaults] stringForKey:@"lastManorAnswerDate"];
+                NSString *lastAnswerDate = [self userStringForKey:@"lastManorAnswerDate"];
                 if (![lastAnswerDate isEqualToString:today]) {
+                    NSUInteger epoch = self.accountEpoch;
                     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1000 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
-                        [self answerManorClassroomQuestion];
+                        if (self.enableGlobalAutomation && self.accountEpoch == epoch) {
+                            [self answerManorClassroomQuestion];
+                        }
                     });
                 }
                 continue;
@@ -9748,9 +9927,7 @@ static NSInteger extractTaskBrowseSeconds(NSDictionary *baseInfo, NSDictionary *
             [self queryManorFarmTasksWithForce:YES];
         });
     } else if (manorClaimedCount == 0 && manorTotalCount > 0) {
-        static NSTimeInterval sLastManorSummaryAt = 0;
-        if (now - sLastManorSummaryAt >= 60.0) {
-            sLastManorSummaryAt = now;
+        if (afThrottleReady(@"manorSummaryLog", 60.0)) {
             NSInteger manorSkipped = MAX((NSInteger)0, manorTotalCount - manorDoneCount);
             if (manorSkipped > 0) {
                 [self recordStage:[NSString stringWithFormat:@"蚂蚁庄园：当前有效饲料任务已全部完成（已完成 %ld/%ld 项，其余 %ld 项需手动交互已跳过）", (long)manorDoneCount, (long)manorTotalCount, (long)manorSkipped]];
@@ -9774,7 +9951,7 @@ static NSInteger extractTaskBrowseSeconds(NSDictionary *baseInfo, NSDictionary *
         if (!_friendsRank) {
             _friendsRank = [NSMutableDictionary dictionary];
         }
-        NSData *data = [[NSUserDefaults standardUserDefaults] objectForKey:@"cachedFriendsRank"];
+        NSData *data = [self userObjectForKey:@"cachedFriendsRank"];
         if (data) {
             @try {
                 NSError *error = nil;
@@ -9803,7 +9980,7 @@ static NSInteger extractTaskBrowseSeconds(NSDictionary *baseInfo, NSDictionary *
         if (!_friendsName) {
             _friendsName = [NSMutableDictionary dictionary];
         }
-        NSData *data = [[NSUserDefaults standardUserDefaults] objectForKey:@"friendsName"];
+        NSData *data = [self userObjectForKey:@"friendsName"];
         if (data) {
             @try {
                 NSError *error = nil;
@@ -9829,7 +10006,11 @@ static NSInteger extractTaskBrowseSeconds(NSDictionary *baseInfo, NSDictionary *
 
 - (NSString *)myUserId {
     if (_myUserId.length) return _myUserId;
-    NSString *saved = [[NSUserDefaults standardUserDefaults] stringForKey:@"lastKnownUserId"];
+    if (self.activeProfileUserId.length) {
+        _myUserId = [self.activeProfileUserId copy];
+        return _myUserId;
+    }
+    NSString *saved = [self userStringForKey:@"lastKnownUserId"];
     if (saved.length) {
         _myUserId = [saved copy];
         return _myUserId;
@@ -9840,15 +10021,14 @@ static NSInteger extractTaskBrowseSeconds(NSDictionary *baseInfo, NSDictionary *
 - (void)setMyUserId:(NSString *)myUserId {
     if (![myUserId isKindOfClass:NSString.class] || !myUserId.length) return;
     _myUserId = [myUserId copy];
-    [[NSUserDefaults standardUserDefaults] setObject:_myUserId forKey:@"lastKnownUserId"];
-    [[NSUserDefaults standardUserDefaults] synchronize];
+    [self setUserObject:_myUserId forKey:@"lastKnownUserId"];
 }
 
 @synthesize lastManorFarmId = _lastManorFarmId;
 
 - (NSString *)lastManorFarmId {
     if (_lastManorFarmId.length) return _lastManorFarmId;
-    NSString *saved = [[NSUserDefaults standardUserDefaults] stringForKey:@"antforest_lastManorFarmId"];
+    NSString *saved = [self userStringForKey:@"antforest_lastManorFarmId"];
     if (saved.length) {
         _lastManorFarmId = [saved copy];
         return _lastManorFarmId;
@@ -9859,8 +10039,9 @@ static NSInteger extractTaskBrowseSeconds(NSDictionary *baseInfo, NSDictionary *
 - (void)setLastManorFarmId:(NSString *)lastManorFarmId {
     _lastManorFarmId = [lastManorFarmId copy];
     if (_lastManorFarmId.length) {
-        [[NSUserDefaults standardUserDefaults] setObject:_lastManorFarmId forKey:@"antforest_lastManorFarmId"];
-        [[NSUserDefaults standardUserDefaults] synchronize];
+        [self setUserObject:_lastManorFarmId forKey:@"antforest_lastManorFarmId"];
+    } else {
+        [self removeUserObjectForKey:@"antforest_lastManorFarmId"];
     }
 }
 
@@ -9868,7 +10049,7 @@ static NSInteger extractTaskBrowseSeconds(NSDictionary *baseInfo, NSDictionary *
 
 - (NSInteger)lastManorFoodStock {
     if (_lastManorFoodStock > 0) return _lastManorFoodStock;
-    NSInteger saved = [[NSUserDefaults standardUserDefaults] integerForKey:@"antforest_lastManorFoodStock"];
+    NSInteger saved = [self userIntegerForKey:@"antforest_lastManorFoodStock" defaultValue:0];
     if (saved > 0) {
         _lastManorFoodStock = saved;
         return _lastManorFoodStock;
@@ -9879,8 +10060,7 @@ static NSInteger extractTaskBrowseSeconds(NSDictionary *baseInfo, NSDictionary *
 - (void)setLastManorFoodStock:(NSInteger)lastManorFoodStock {
     _lastManorFoodStock = lastManorFoodStock;
     if (lastManorFoodStock >= 0) {
-        [[NSUserDefaults standardUserDefaults] setInteger:lastManorFoodStock forKey:@"antforest_lastManorFoodStock"];
-        [[NSUserDefaults standardUserDefaults] synchronize];
+        [self setUserInteger:lastManorFoodStock forKey:@"antforest_lastManorFoodStock"];
     }
 }
 
@@ -9888,7 +10068,7 @@ static NSInteger extractTaskBrowseSeconds(NSDictionary *baseInfo, NSDictionary *
 
 - (NSInteger)lastManorFoodStockLimit {
     if (_lastManorFoodStockLimit > 0) return _lastManorFoodStockLimit;
-    NSInteger saved = [[NSUserDefaults standardUserDefaults] integerForKey:@"antforest_lastManorFoodStockLimit"];
+    NSInteger saved = [self userIntegerForKey:@"antforest_lastManorFoodStockLimit" defaultValue:0];
     if (saved > 0) {
         _lastManorFoodStockLimit = saved;
         return _lastManorFoodStockLimit;
@@ -9899,18 +10079,17 @@ static NSInteger extractTaskBrowseSeconds(NSDictionary *baseInfo, NSDictionary *
 - (void)setLastManorFoodStockLimit:(NSInteger)lastManorFoodStockLimit {
     _lastManorFoodStockLimit = lastManorFoodStockLimit;
     if (lastManorFoodStockLimit > 0) {
-        [[NSUserDefaults standardUserDefaults] setInteger:lastManorFoodStockLimit forKey:@"antforest_lastManorFoodStockLimit"];
-        [[NSUserDefaults standardUserDefaults] synchronize];
+        [self setUserInteger:lastManorFoodStockLimit forKey:@"antforest_lastManorFoodStockLimit"];
     }
 }
 
 static NSTimeInterval sLastManorSubFarmReceivedAt = 0;
 
 - (void)syncManorAnimalStatus {
-    if (!self.enableAutoManor || isManorRiskRestricted()) return;
+    if (!self.enableGlobalAutomation || !self.enableAutoManor || isManorRiskRestricted()) return;
     PSDJsBridge *bridge = [self effectiveManorBridge];
     if (!bridge) return;
-    NSString *uid = self.myUserId.length ? self.myUserId : ([[NSUserDefaults standardUserDefaults] stringForKey:@"lastKnownUserId"] ?: @"");
+    NSString *uid = self.myUserId.length ? self.myUserId : ([self userStringForKey:@"lastKnownUserId"] ?: @"");
     NSString *farmId = self.lastManorFarmId ?: @"";
     if (!farmId.length && uid.length) {
         farmId = [uid stringByAppendingString:uid];
@@ -9927,14 +10106,16 @@ static NSTimeInterval sLastManorSubFarmReceivedAt = 0;
 }
 
 - (void)enterManorFarmWithForce:(BOOL)force {
-    if (!self.enableAutoManor || isManorRiskRestricted()) return;
+    if (!self.enableGlobalAutomation || !self.enableAutoManor || isManorRiskRestricted()) return;
     NSTimeInterval now = [[NSDate date] timeIntervalSince1970];
     if (!force && sLastManorEnterSentAt > 0 && (now - sLastManorEnterSentAt < 15.0)) return;
     PSDJsBridge *bridge = (self.manorBridge && self.manorBridge != self.jsBridge) ? self.manorBridge : self.jsBridge;
     if (!bridge) return;
     sLastManorEnterSentAt = now;
+    sManorActionInFlightUntil = MAX(sManorActionInFlightUntil, now + 3.0);
+    NSUInteger enterEpoch = self.accountEpoch;
     
-    NSString *uid = self.myUserId.length ? self.myUserId : ([[NSUserDefaults standardUserDefaults] stringForKey:@"lastKnownUserId"] ?: @"");
+    NSString *uid = self.myUserId.length ? self.myUserId : ([self userStringForKey:@"lastKnownUserId"] ?: @"");
     NSString *farmId = self.lastManorFarmId ?: @"";
     if (uid.length && farmId.length && ![farmId containsString:uid]) {
         farmId = @"";
@@ -9956,23 +10137,23 @@ static NSTimeInterval sLastManorSubFarmReceivedAt = 0;
     
     // 兜底保障：若 2.6s 内 enterFarm 未返回 subFarmVO，且未触发风控冷却，才补发 syncAnimalStatus
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2600 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
-        if (!isManorRiskRestricted() && sLastManorSubFarmReceivedAt < sentAt) {
+        if (self.enableGlobalAutomation && self.enableAutoManor && self.accountEpoch == enterEpoch && !isManorRiskRestricted() && sLastManorSubFarmReceivedAt < sentAt) {
             [self syncManorAnimalStatus];
         }
     });
 }
 
 - (void)feedManorChicken {
-    if (!self.enableAutoManor || isManorRiskRestricted()) return;
+    if (!self.enableGlobalAutomation || !self.enableAutoManor || isManorRiskRestricted()) return;
     if (self.isManorChickenEating) {
         [self recordStage:@"蚂蚁庄园：小鸡当前正在进食中，暂无需投喂"];
         return;
     }
     
-    static NSTimeInterval lastFeedTime = 0;
     NSTimeInterval now = [[NSDate date] timeIntervalSince1970];
-    if (now - lastFeedTime < 4.0) return;
-    lastFeedTime = now;
+    if (!afThrottleReady(@"manorFeedChicken", 4.0)) return;
+    sManorActionInFlightUntil = MAX(sManorActionInFlightUntil, now + 3.0);
+    NSUInteger epoch = self.accountEpoch;
     
     // 1. 投喂前，若处于庄园页面则先关闭抽屉面板
     if (self.manorBridge && self.manorBridge != self.jsBridge) {
@@ -9998,7 +10179,7 @@ static NSTimeInterval sLastManorSubFarmReceivedAt = 0;
             syncUserId = [farmId substringFromIndex:farmId.length / 2];
         }
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1500 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
-            if (isManorRiskRestricted()) return;
+            if (!self.enableGlobalAutomation || !self.enableAutoManor || isManorRiskRestricted() || self.accountEpoch != epoch) return;
             NSString *syncArg = [NSString stringWithFormat:@"[{\"handlerName\":\"rpc\",\"data\":{\"operationType\":\"com.alipay.antfarm.syncAnimalStatus\",\"showError\":false,\"showLoading\":false,\"requestData\":[{\"farmId\":\"%@\",\"operType\":\"FEEDSYNC\",\"queryFoodStockInfo\":false,\"recall\":false,\"requestType\":\"NORMAL\",\"sceneCode\":\"ANTFARM\",\"source\":\"H5\",\"userId\":\"%@\",\"version\":\"1.8.2302070202.46\"}],\"getResponse\":true},\"callbackId\":\"rpc_%@.%@\"}]", farmId ?: @"", syncUserId ?: @"", [NSString stringWithFormat:@"%ld", (long)([[NSDate date] timeIntervalSince1970] * 1000)], [AntForestManager getNumberRandom:15]];
             [self safeFlushBridge:bridge message:syncArg url:url];
         });
@@ -10010,7 +10191,7 @@ static NSTimeInterval sLastManorSubFarmReceivedAt = 0;
         // 刚投喂 180g 腾出背包空位后，若处于活跃时段则顺手补领一次先前因背包满暂缓领取的已完成饲料任务
         if (isWithinTaskActiveHours()) {
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(5.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                if (self.enableAutoManor && !isManorRiskRestricted()) {
+                if (self.enableGlobalAutomation && self.enableAutoManor && self.accountEpoch == epoch && !isManorRiskRestricted()) {
                     [self queryManorFarmTasksWithForce:YES];
                 }
             });
@@ -10103,10 +10284,11 @@ static NSTimeInterval sLastManorSubFarmReceivedAt = 0;
 }
 
 - (void)collectManorChickenManurePot:(NSString *)potNo {
-    if (!self.enableAutoManor || isManorRiskRestricted() || !potNo.length) return;
+    if (!self.enableGlobalAutomation || !self.enableAutoManor || isManorRiskRestricted() || !potNo.length) return;
     PSDJsBridge *bridge = (self.manorBridge && self.manorBridge != self.jsBridge) ? self.manorBridge : self.jsBridge;
     if (!bridge) return;
     NSTimeInterval now = [[NSDate date] timeIntervalSince1970];
+    sManorActionInFlightUntil = MAX(sManorActionInFlightUntil, now + 2.5);
     NSString *timeStamp = [NSString stringWithFormat:@"%ld", (long)(now * 1000)];
     NSString *randNum = [AntForestManager getNumberRandom:15];
     NSString *url = (bridge == self.manorBridge && self.manorH5Url.length) ? self.manorH5Url : ([self effectiveUrlForBridge:bridge] ?: @"https://render.alipay.com/p/yuyan/180020010001247580/home.html");
@@ -10137,39 +10319,42 @@ static NSUInteger sManorHireProbeToken = 0;
 }
 
 - (void)runManorDailyQuizBackground {
-    if (!self.enableAutoManor || isManorRiskRestricted() || !isWithinTaskActiveHours()) return;
+    if (!self.enableGlobalAutomation || !self.enableAutoManor || isManorRiskRestricted() || !isWithinTaskActiveHours()) return;
     NSString *today = getCurrentDateString();
     if ([sManorQuizDoneDate isEqualToString:today]) return;
     PSDJsBridge *bridge = [self effectiveManorBridge];
     if (!bridge) return;
-    static NSTimeInterval sLastQuizReq = 0;
     NSTimeInterval now = [[NSDate date] timeIntervalSince1970];
-    if (now - sLastQuizReq < 60.0) return;
-    sLastQuizReq = now;
+    if (!afThrottleReady(@"manorDailyQuiz", 60.0)) return;
+    sManorActionInFlightUntil = MAX(sManorActionInFlightUntil, now + 3.0);
     NSString *ts = [NSString stringWithFormat:@"%ld", (long)(now * 1000)];
     NSString *argQuiz = [NSString stringWithFormat:@"[{\"handlerName\":\"rpc\",\"data\":{\"operationType\":\"com.alipay.reading.game.dadaDaily.home\",\"showError\":false,\"showLoading\":false,\"requestData\":[{\"activityId\":100,\"dadaVersion\":\"1.3.0\",\"version\":1}],\"getResponse\":true},\"callbackId\":\"rpc_manor_quiz_%@.%@\"}]", ts, [AntForestManager getNumberRandom:12]];
     [self safeFlushBridge:bridge message:argQuiz url:[self effectiveManorUrlForBridge:bridge]];
 }
 
 - (void)runManorKitchenBackground {
-    if (!self.enableAutoManor || isManorRiskRestricted() || !isWithinTaskActiveHours()) return;
+    if (!self.enableGlobalAutomation || !self.enableAutoManor || isManorRiskRestricted() || !isWithinTaskActiveHours()) return;
     NSString *today = getCurrentDateString();
     if ([sManorKitchenDoneDate isEqualToString:today]) return;
     PSDJsBridge *bridge = [self effectiveManorBridge];
     if (!bridge) return;
     sManorKitchenDoneDate = today;
+    sManorActionInFlightUntil = MAX(sManorActionInFlightUntil, [[NSDate date] timeIntervalSince1970] + 3.5);
+    NSUInteger epoch = self.accountEpoch;
     NSString *url = [self effectiveManorUrlForBridge:bridge];
     NSString *ts = [NSString stringWithFormat:@"%ld", (long)([[NSDate date] timeIntervalSince1970] * 1000)];
-    NSString *uid = self.myUserId.length ? self.myUserId : ([[NSUserDefaults standardUserDefaults] stringForKey:@"lastKnownUserId"] ?: @"");
+    NSString *uid = self.myUserId.length ? self.myUserId : ([self userStringForKey:@"lastKnownUserId"] ?: @"");
     NSString *argDaily = [NSString stringWithFormat:@"[{\"handlerName\":\"rpc\",\"data\":{\"operationType\":\"com.alipay.antfarm.collectDailyFoodMaterial\",\"showError\":false,\"showLoading\":false,\"requestData\":[{\"collectDailyFoodMaterialAmount\":1,\"requestType\":\"RPC\",\"sceneCode\":\"ANTFARM\",\"source\":\"antfarmzuofanrw\",\"version\":\"unknown\"}],\"getResponse\":true},\"callbackId\":\"rpc_manor_kitchen_%@.%@\"}]", ts, [AntForestManager getNumberRandom:12]];
     [self safeFlushBridge:bridge message:argDaily url:url];
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.8 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        if (!self.enableGlobalAutomation || !self.enableAutoManor || self.accountEpoch != epoch) return;
         NSString *ts2 = [NSString stringWithFormat:@"%ld", (long)([[NSDate date] timeIntervalSince1970] * 1000)];
         NSString *argLimited = [NSString stringWithFormat:@"[{\"handlerName\":\"rpc\",\"data\":{\"operationType\":\"com.alipay.antfarm.collectDailyLimitedFoodMaterial\",\"showError\":false,\"showLoading\":false,\"requestData\":[{\"collectDailyLimitedFoodMaterialAmount\":1,\"requestType\":\"RPC\",\"sceneCode\":\"ANTFARM\",\"source\":\"kitchen\",\"version\":\"unknown\"}],\"getResponse\":true},\"callbackId\":\"rpc_manor_kitchen_%@.%@\"}]", ts2, [AntForestManager getNumberRandom:12]];
         [self safeFlushBridge:bridge message:argLimited url:url];
     });
     if (uid.length) {
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.8 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            if (!self.enableGlobalAutomation || !self.enableAutoManor || self.accountEpoch != epoch) return;
             NSString *ts3 = [NSString stringWithFormat:@"%ld", (long)([[NSDate date] timeIntervalSince1970] * 1000)];
             NSString *argCook = [NSString stringWithFormat:@"[{\"handlerName\":\"rpc\",\"data\":{\"operationType\":\"com.alipay.antfarm.cook\",\"showError\":false,\"showLoading\":false,\"requestData\":[{\"requestType\":\"RPC\",\"sceneCode\":\"ANTFARM\",\"source\":\"antfarmzuofanrw\",\"userId\":\"%@\",\"version\":\"unknown\"}],\"getResponse\":true},\"callbackId\":\"rpc_manor_cook_%@.%@\"}]", uid, ts3, [AntForestManager getNumberRandom:12]];
             [self safeFlushBridge:bridge message:argCook url:url];
@@ -10178,13 +10363,12 @@ static NSUInteger sManorHireProbeToken = 0;
 }
 
 - (void)harvestManorEggsWithFarmId:(NSString *)farmId {
-    if (!self.enableAutoManor || isManorRiskRestricted() || !farmId.length) return;
+    if (!self.enableGlobalAutomation || !self.enableAutoManor || isManorRiskRestricted() || !farmId.length) return;
     PSDJsBridge *bridge = [self effectiveManorBridge];
     if (!bridge) return;
-    static NSTimeInterval sLastHarvestTime = 0;
     NSTimeInterval now = [[NSDate date] timeIntervalSince1970];
-    if (now - sLastHarvestTime < 30.0) return;
-    sLastHarvestTime = now;
+    if (!afThrottleReady(@"manorHarvestEggs", 30.0)) return;
+    sManorActionInFlightUntil = MAX(sManorActionInFlightUntil, now + 2.5);
     [self recordStage:@"蚂蚁庄园：检测到爱心鸡蛋已成熟，正在后台自动收取..."];
     NSString *ts = [NSString stringWithFormat:@"%ld", (long)(now * 1000)];
     NSString *argHarvest = [NSString stringWithFormat:@"[{\"handlerName\":\"rpc\",\"data\":{\"operationType\":\"com.alipay.antfarm.harvestProduce\",\"showError\":false,\"showLoading\":false,\"requestData\":[{\"canMock\":true,\"farmId\":\"%@\",\"giftType\":\"\",\"requestType\":\"NORMAL\",\"sceneCode\":\"ANTFARM\",\"source\":\"H5\",\"version\":\"1.8.2302070202.46\"}],\"getResponse\":true},\"callbackId\":\"rpc_manor_egg_%@.%@\"}]", farmId, ts, [AntForestManager getNumberRandom:12]];
@@ -10192,13 +10376,13 @@ static NSUInteger sManorHireProbeToken = 0;
 }
 
 - (void)recallManorChickenWithAnimalId:(NSString *)animalId currentFarmId:(NSString *)currentFarmId masterFarmId:(NSString *)masterFarmId locationType:(NSString *)locationType masterUserId:(NSString *)masterUserId {
-    if (!self.enableAutoManor || isManorRiskRestricted() || !animalId.length) return;
+    if (!self.enableGlobalAutomation || !self.enableAutoManor || isManorRiskRestricted() || !animalId.length) return;
     PSDJsBridge *bridge = [self effectiveManorBridge];
     if (!bridge) return;
-    static NSTimeInterval sLastRecallTime = 0;
     NSTimeInterval now = [[NSDate date] timeIntervalSince1970];
-    if (now - sLastRecallTime < 30.0) return;
-    sLastRecallTime = now;
+    if (!afThrottleReady(@"manorRecallChicken", 30.0)) return;
+    sManorActionInFlightUntil = MAX(sManorActionInFlightUntil, now + 3.0);
+    NSUInteger epoch = self.accountEpoch;
     NSString *ts = [NSString stringWithFormat:@"%ld", (long)(now * 1000)];
     NSString *url = [self effectiveManorUrlForBridge:bridge];
     if ([locationType isEqualToString:@"ORCHARD"] && masterUserId.length) {
@@ -10211,15 +10395,17 @@ static NSUInteger sManorHireProbeToken = 0;
         [self safeFlushBridge:bridge message:argRecall url:url];
     }
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        if (!self.enableGlobalAutomation || !self.enableAutoManor || isManorRiskRestricted() || self.accountEpoch != epoch) return;
         [self enterManorFarmWithForce:YES];
     });
 }
 
 - (void)startManorHireChickenScanWithNeededCount:(NSInteger)neededCount {
-    if (!self.enableAutoManor || !self.enableManorHire || isEnergyPriorityQuietWindow() || isManorRiskRestricted() || neededCount <= 0) return;
+    if (!self.enableGlobalAutomation || !self.enableAutoManor || !self.enableManorHire || isEnergyPriorityQuietWindow() || isManorRiskRestricted() || neededCount <= 0) return;
     PSDJsBridge *bridge = [self effectiveManorBridge];
     if (!bridge) return;
     NSTimeInterval now = [[NSDate date] timeIntervalSince1970];
+    sManorActionInFlightUntil = MAX(sManorActionInFlightUntil, now + 3.0);
     if (sManorHirePending && (now - sManorHirePendingAt > 20.0)) {
         sManorHirePending = NO;
     }
@@ -10262,7 +10448,7 @@ static NSUInteger sManorHireProbeToken = 0;
 }
 
 - (void)probeNextManorHireCandidate {
-    if (!self.enableAutoManor || !self.enableManorHire || isManorRiskRestricted() || sManorHireNeededCount <= 0 || !sManorHireCandidateQueue.count) return;
+    if (!self.enableGlobalAutomation || !self.enableAutoManor || !self.enableManorHire || isManorRiskRestricted() || sManorHireNeededCount <= 0 || !sManorHireCandidateQueue.count) return;
     PSDJsBridge *bridge = [self effectiveManorBridge];
     if (!bridge) return;
     NSString *uid = [sManorHireCandidateQueue firstObject];
@@ -10271,11 +10457,13 @@ static NSUInteger sManorHireProbeToken = 0;
     if (!sManorHireTargetUserIds) sManorHireTargetUserIds = [NSMutableSet set];
     [sManorHireTargetUserIds addObject:uid];
     NSUInteger token = ++sManorHireProbeToken;
+    NSUInteger epoch = self.accountEpoch;
+    sManorActionInFlightUntil = MAX(sManorActionInFlightUntil, [[NSDate date] timeIntervalSince1970] + 6.5);
     NSString *ts = [NSString stringWithFormat:@"%ld", (long)([[NSDate date] timeIntervalSince1970] * 1000)];
     NSString *argEnterFriend = [NSString stringWithFormat:@"[{\"handlerName\":\"rpc\",\"data\":{\"operationType\":\"com.alipay.antfarm.enterFarm\",\"showError\":false,\"showLoading\":false,\"requestData\":[{\"queryLastRecordNum\":true,\"recall\":false,\"requestType\":\"NORMAL\",\"sceneCode\":\"ANTFARM\",\"source\":\"H5\",\"userId\":\"%@\"}],\"getResponse\":true},\"callbackId\":\"rpc_manor_hire_enter_%@.%@\"}]", uid, ts, [AntForestManager getNumberRandom:12]];
     [self safeFlushBridge:bridge message:argEnterFriend url:[self effectiveManorUrlForBridge:bridge]];
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(6 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        if (token == sManorHireProbeToken && sManorHireNeededCount > 0 && !sManorHirePending && sManorHireCandidateQueue.count > 0) {
+        if (self.enableGlobalAutomation && self.accountEpoch == epoch && token == sManorHireProbeToken && sManorHireNeededCount > 0 && !sManorHirePending && sManorHireCandidateQueue.count > 0) {
             [sManorHireTargetUserIds removeObject:uid];
             [self probeNextManorHireCandidate];
         }
@@ -10283,17 +10471,15 @@ static NSUInteger sManorHireProbeToken = 0;
 }
 
 - (void)collectManorChickenManure {
-    if (!self.enableAutoManor) return;
+    if (!self.enableGlobalAutomation || !self.enableAutoManor) return;
     
     NSString *today = getCurrentDateString();
     if ([self.lastManorManureCollectDate isEqualToString:today]) {
         return;
     }
     
-    static NSTimeInterval lastCollectTime = 0;
-    NSTimeInterval now = [[NSDate date] timeIntervalSince1970];
-    if (now - lastCollectTime < 15) return;
-    lastCollectTime = now;
+    if (!afThrottleReady(@"manorCollectManure", 15.0)) return;
+    sManorActionInFlightUntil = MAX(sManorActionInFlightUntil, [[NSDate date] timeIntervalSince1970] + 2.5);
     
     [self executeManorScriptOnWebView:@"(()=>{try{"
      "function triggerClick(el){if(!el)return;try{el.click();}catch(e){}}"
@@ -10309,16 +10495,14 @@ static NSUInteger sManorHireProbeToken = 0;
 }
 
 - (void)runManorBackgroundMonitor {
-    if (!self.enableAutoManor || isEnergyPriorityQuietWindow() || isManorRiskRestricted()) return;
+    if (!self.enableGlobalAutomation || !self.enableAutoManor || isEnergyPriorityQuietWindow() || isManorRiskRestricted()) return;
     PSDJsBridge *bridge = [self effectiveManorBridge];
     if (!bridge) return;
-    static NSTimeInterval sLastManorMonitorTime = 0;
     NSTimeInterval now = [[NSDate date] timeIntervalSince1970];
     // 防风控降频：凌晨低谷（00:35~06:50）每 45 分钟查一次；白天安全档 15 分钟 / 均衡档 8 分钟 / 极速档 5 分钟
     NSTimeInterval minGap = isLateNightLowActivityWindow()
         ? 2700.0
         : (self.collectSpeedMode == 2 ? 300.0 : (self.collectSpeedMode == 1 ? 480.0 : 900.0));
-    if (now - sLastManorMonitorTime < minGap) return;
     if (sLastManorRoutineAt > 0 && (now - sLastManorRoutineAt < 90.0)) return;
     
     // 智能进食休眠：仅照看喂小鸡/防偷吃/补雇/收蛋收肥；小鸡确认满盆进食且剩余倒计时 > 12 分钟、无需补雇时直接休眠不空刷
@@ -10326,13 +10510,11 @@ static NSUInteger sManorHireProbeToken = 0;
     if (self.isManorChickenEating && sManorChickenEatUntil > (now + 720.0) && !needsHireCheck) {
         return;
     }
-    
-    sLastManorMonitorTime = now;
+    if (!afThrottleReady(@"manorMonitor", minGap)) return;
     sLastManorRoutineAt = now;
     
-    // 持续照看仅调用 enterManorFarm（负责喂食、驱赶偷吃、召回外出、补雇小鸡、收成熟爱心蛋与鸡屎肥），
-    // 不再重复轮询签到/答题/厨房/日常任务列表（日常任务由每日一次性串行链完成后当天停跑）
-    [self enterManorFarm];
+    // 持续照看仅调用 enterManorFarm（加入单轨顺序队列，负责喂食、驱赶偷吃、召回外出、补雇小鸡、收成熟爱心蛋与鸡屎肥）
+    [self enqueueManorSerialStepsIncludeActiveTasks:NO];
 }
 
 static BOOL sManorDrawRunning = NO;
@@ -10371,7 +10553,7 @@ static BOOL isSafeManorDrawTask(NSString *bizKey, NSString *title, NSString *des
 }
 
 - (void)queryManorDrawTaskListForScene:(NSString *)taskSceneCode {
-    if (!self.enableAutoManor || isManorRiskRestricted() || !taskSceneCode.length || !isWithinTaskActiveHours()) return;
+    if (!self.enableGlobalAutomation || !self.enableAutoManor || isManorRiskRestricted() || !taskSceneCode.length || !isWithinTaskActiveHours()) return;
     PSDJsBridge *bridge = [self effectiveManorBridge];
     if (!bridge) return;
     BOOL isIP = [taskSceneCode containsString:@"IP"];
@@ -10384,7 +10566,7 @@ static BOOL isSafeManorDrawTask(NSString *bizKey, NSString *title, NSString *des
 }
 
 - (void)queryManorDrawMachineActivityForScene:(NSString *)scene otherScene:(NSString *)otherScene {
-    if (!self.enableAutoManor || isManorRiskRestricted() || !scene.length || !isWithinTaskActiveHours()) return;
+    if (!self.enableGlobalAutomation || !self.enableAutoManor || isManorRiskRestricted() || !scene.length || !isWithinTaskActiveHours()) return;
     PSDJsBridge *bridge = [self effectiveManorBridge];
     if (!bridge) return;
     BOOL isIP = [scene containsString:@"ip"];
@@ -10396,7 +10578,7 @@ static BOOL isSafeManorDrawTask(NSString *bizKey, NSString *title, NSString *des
 }
 
 - (void)receiveManorDrawTaskAward:(NSString *)taskId awardType:(NSString *)awardType taskSceneCode:(NSString *)taskSceneCode title:(NSString *)title {
-    if (!self.enableAutoManor || isManorRiskRestricted() || !taskId.length || !taskSceneCode.length) return;
+    if (!self.enableGlobalAutomation || !self.enableAutoManor || isManorRiskRestricted() || !taskId.length || !taskSceneCode.length) return;
     PSDJsBridge *bridge = [self effectiveManorBridge];
     if (!bridge) return;
     NSString *ts = [NSString stringWithFormat:@"%ld", (long)([[NSDate date] timeIntervalSince1970] * 1000)];
@@ -10408,7 +10590,7 @@ static BOOL isSafeManorDrawTask(NSString *bizKey, NSString *title, NSString *des
 }
 
 - (void)runManorDrawMachineBackground {
-    if (!self.enableAutoManor || isManorRiskRestricted() || !isWithinTaskActiveHours()) return;
+    if (!self.enableGlobalAutomation || !self.enableAutoManor || isManorRiskRestricted() || !isWithinTaskActiveHours()) return;
     PSDJsBridge *bridge = [self effectiveManorBridge];
     if (!bridge) return;
     NSTimeInterval now = [[NSDate date] timeIntervalSince1970];
@@ -10421,7 +10603,7 @@ static BOOL isSafeManorDrawTask(NSString *bizKey, NSString *title, NSString *des
     sManorDrawIpPass = 0;
     NSUInteger myToken = ++sManorDrawRunToken;
     
-    NSString *uid = self.myUserId.length ? self.myUserId : ([[NSUserDefaults standardUserDefaults] stringForKey:@"lastKnownUserId"] ?: @"");
+    NSString *uid = self.myUserId.length ? self.myUserId : ([self userStringForKey:@"lastKnownUserId"] ?: @"");
     NSString *url = [self effectiveManorUrlForBridge:bridge];
     if (uid.length) {
         NSString *ts = [NSString stringWithFormat:@"%ld", (long)(now * 1000)];
@@ -10441,7 +10623,7 @@ static BOOL isSafeManorDrawTask(NSString *bizKey, NSString *title, NSString *des
 }
 
 - (void)handleManorDrawTaskList:(NSArray *)taskList taskSceneCode:(NSString *)taskSceneCode {
-    if (!self.enableAutoManor || !taskList.count || !taskSceneCode.length) return;
+    if (!self.enableGlobalAutomation || !self.enableAutoManor || !taskList.count || !taskSceneCode.length) return;
     PSDJsBridge *bridge = [self effectiveManorBridge];
     if (!bridge) return;
     NSString *url = [self effectiveManorUrlForBridge:bridge];
@@ -10558,52 +10740,15 @@ static BOOL isSafeManorDrawTask(NSString *bizKey, NSString *title, NSString *des
 }
 
 - (void)checkAndRunManorAutomations {
-    if (!self.enableAutoManor || isManorRiskRestricted()) return;
-    
-    static NSTimeInterval lastCheckTime = 0;
+    if (!self.enableGlobalAutomation || !self.enableAutoManor || isManorRiskRestricted()) return;
     NSTimeInterval now = [[NSDate date] timeIntervalSince1970];
     // 消除与 runManorBackgroundMonitor 5 秒内背靠背双重轰炸：90 秒内刚体检过直接跳过
-    if (now - lastCheckTime < 60.0) return;
     if (sLastManorRoutineAt > 0 && (now - sLastManorRoutineAt < 90.0)) return;
-    lastCheckTime = now;
+    if (!afThrottleReady(@"manorCheckAndRun", 60.0)) return;
     sLastManorRoutineAt = now;
-    
     self.isManorChickenEating = NO;
-    
-    [self recordStage:@"蚂蚁庄园：正在执行日常自动化体检..."];
-    
-    // 0. 主动刷新庄园主页状态（获取小鸡进食、饭盆余粮、饲料存量等状态）
-    [self enterManorFarm];
-    
-    // 1. 每日签到（错峰防并发）
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1200 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
-        [self signManorDaily];
-    });
-    
-    // 2. 智能答题（森林首页走纯 RPC dadaDaily，进入庄园页同时兼容前端脚本）
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2400 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
-        [self runManorDailyQuizBackground];
-        [self answerManorClassroomQuestion];
-    });
-    
-    // 2.5 小鸡厨房领每日免费食材并自动做菜
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3600 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
-        [self runManorKitchenBackground];
-    });
-    
-    // 3. 收取肥料（仅在今日未收取时尝试）
-    NSString *today = getCurrentDateString();
-    if (![self.lastManorManureCollectDate isEqualToString:today]) {
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(4600 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
-            [self collectManorChickenManure];
-        });
-    }
-    
-    // 4. 投喂/召回/驱赶/雇佣统一交由 enterManorFarm 回包按“驱赶 → 召回 → 喂食 → 雇佣”严格顺序触发，不再盲目提前投喂
-    // 5. 庄园饲料任务体检与做任务（装扮抽抽乐由主串行链作为紧随其后的独立串行步骤执行，杜绝交错）
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(5600 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
-        [self queryManorFarmTasks];
-    });
+    [self recordStage:@"蚂蚁庄园：正在将日常自动化体检加入顺序执行队列..."];
+    [self enqueueManorSerialStepsIncludeActiveTasks:YES];
 }
 
 - (void)triggerManorRiskCooldownWithReason:(NSString *)reason durationSeconds:(NSTimeInterval)duration {
@@ -10611,8 +10756,7 @@ static BOOL isSafeManorDrawTask(NSString *bizKey, NSString *title, NSString *des
     NSTimeInterval targetUntil = now + MAX(1800.0, duration);
     if (targetUntil > sManorRiskCooldownUntil) {
         sManorRiskCooldownUntil = targetUntil;
-        [[NSUserDefaults standardUserDefaults] setDouble:targetUntil forKey:@"manorRiskCooldownUntil"];
-        [[NSUserDefaults standardUserDefaults] synchronize];
+        [self setUserObject:@(targetUntil) forKey:@"manorRiskCooldownUntil"];
     }
     sManorDrawRunning = NO;
     sManorHirePending = NO;
@@ -10632,9 +10776,9 @@ static BOOL isSafeManorDrawTask(NSString *bizKey, NSString *title, NSString *des
 }
 
 - (void)handleManorResponse:(NSDictionary *)dict {
-    if (!self.enableAutoManor) return;
+    if (!self.enableGlobalAutomation || !self.enableAutoManor) return;
     if (![dict isKindOfClass:NSDictionary.class]) return;
-    
+    sManorActionInFlightUntil = MAX(sManorActionInFlightUntil, [[NSDate date] timeIntervalSince1970] + 2.5);
     @try {
         NSDictionary *resData = [dict[@"resData"] isKindOfClass:NSDictionary.class] ? dict[@"resData"] : dict;
         NSString *manorRespId = [NSString stringWithFormat:@"%@", dict[@"responseId"] ?: (dict[@"callbackId"] ?: @"")];
@@ -11132,11 +11276,9 @@ static BOOL isSafeManorDrawTask(NSString *bizKey, NSString *title, NSString *des
                 }
             }
             if (todaySigned) {
-                static NSString *lastLoggedSignKey = nil;
-                if (![lastLoggedSignKey isEqualToString:today]) {
-                    lastLoggedSignKey = [today copy];
+                if (afThrottleReady([NSString stringWithFormat:@"manorSignLog_%@", today], 86400.0)) {
                     [self recordStage:[NSString stringWithFormat:@"蚂蚁庄园：今日已连续签到（已连签 %ld 天），已稳拿 %ldg 饲料", (long)contDays, (long)award]];
-                    [[NSUserDefaults standardUserDefaults] setObject:today forKey:@"lastManorSignDate"];
+                    [self setUserObject:today forKey:@"lastManorSignDate"];
                 }
             } else {
                 [self signManorDaily];
@@ -11297,7 +11439,7 @@ static NSString *sLastFarmTriggerTitle = nil;
 static NSString *sLastFarmTriggerTaskId = nil;
 
 - (void)triggerFarmTbTask:(NSString *)taskId plantType:(NSString *)plantType title:(NSString *)title {
-    if (!taskId.length || !plantType.length) return;
+    if (!self.enableGlobalAutomation || !taskId.length || !plantType.length) return;
     PSDJsBridge *tbBridge = self.farmBridge ?: self.jsBridge;
     if (!tbBridge) return;
     sLastFarmTriggerTitle = [title copy];
@@ -11309,7 +11451,7 @@ static NSString *sLastFarmTriggerTaskId = nil;
 }
 
 - (void)runFarmSupportAgriCheck {
-    if (!isWithinTaskActiveHours() || !self.enableAutoFarmTasks) return;
+    if (!self.enableGlobalAutomation || !isWithinTaskActiveHours() || !self.enableAutoFarmTasks) return;
     PSDJsBridge *bridge = self.farmBridge ?: self.jsBridge;
     if (!bridge) return;
     static NSTimeInterval sLastSupportAgriAt = 0;
@@ -11327,7 +11469,7 @@ static NSString *sLastFarmTriggerTaskId = nil;
 }
 
 - (void)handleFarmSupportAgriResponse:(NSDictionary *)dict respId:(NSString *)respId {
-    if (![dict isKindOfClass:NSDictionary.class] || !self.enableAutoFarmTasks) return;
+    if (!self.enableGlobalAutomation || ![dict isKindOfClass:NSDictionary.class] || !self.enableAutoFarmTasks) return;
     @try {
         NSDictionary *resData = [dict[@"resData"] isKindOfClass:NSDictionary.class] ? dict[@"resData"] : dict;
         PSDJsBridge *bridge = self.farmBridge ?: self.jsBridge;
@@ -11485,7 +11627,7 @@ static BOOL afIsOrchardRpcOk(NSDictionary *resData, NSDictionary *dict) {
 }
 
 - (void)runFarmOrchardDrawCheckForce:(BOOL)force {
-    if (!isWithinTaskActiveHours() || !self.enableAutoFarmTasks) return;
+    if (!self.enableGlobalAutomation || !isWithinTaskActiveHours() || !self.enableAutoFarmTasks) return;
     PSDJsBridge *bridge = self.farmBridge ?: self.jsBridge;
     if (!bridge) return;
     static NSTimeInterval sLastOrchardDrawCheckAt = 0;
@@ -11504,7 +11646,7 @@ static BOOL afIsOrchardRpcOk(NSDictionary *resData, NSDictionary *dict) {
 }
 
 - (void)handleFarmExtrasResponse:(NSDictionary *)dict respId:(NSString *)respId {
-    if (![dict isKindOfClass:NSDictionary.class] || !self.enableAutoFarmTasks) return;
+    if (!self.enableGlobalAutomation || ![dict isKindOfClass:NSDictionary.class] || !self.enableAutoFarmTasks) return;
     @try {
         NSDictionary *resData = [dict[@"resData"] isKindOfClass:NSDictionary.class] ? dict[@"resData"] : dict;
         PSDJsBridge *bridge = self.farmBridge ?: self.jsBridge;
@@ -12023,7 +12165,7 @@ static BOOL afIsOrchardRpcOk(NSDictionary *resData, NSDictionary *dict) {
             if (blance > 0 && sFarmOrchardDrawSteps < 10) {
                 sFarmOrchardDrawSteps++;
                 NSString *actId = [sFarmOrchardDrawActId copy];
-                NSString *effectiveUid = self.myUserId.length ? self.myUserId : ([[NSUserDefaults standardUserDefaults] stringForKey:@"lastKnownUserId"] ?: @"");
+                NSString *effectiveUid = self.myUserId.length ? self.myUserId : ([self userStringForKey:@"lastKnownUserId"] ?: @"");
                 BOOL doBatch = (blance >= 5);
                 NSInteger batchTimes = MIN(blance, 5);
                 dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.95 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
@@ -12297,6 +12439,7 @@ static BOOL afGbIsHardBlockedTask(NSString *cfgType, NSString *taskId, NSString 
 }
 
 - (void)sendGoldenBeanRpc:(NSString *)opType requestData:(NSArray *)reqData cbPrefix:(NSString *)cbPrefix {
+    if (!self.enableGlobalAutomation) return;
     PSDJsBridge *bridge = [self effectiveGoldenBeanBridge];
     if (!bridge || !opType.length || !reqData) return;
     NSString *ts = [NSString stringWithFormat:@"%lld", (long long)([[NSDate date] timeIntervalSince1970] * 1000.0)];
@@ -12318,7 +12461,7 @@ static BOOL afGbIsHardBlockedTask(NSString *cfgType, NSString *taskId, NSString 
 }
 
 - (void)runGoldenBeanAutomationWithForce:(BOOL)force {
-    if (!self.enableAutoGoldenBean || !isWithinTaskActiveHours() || isEnergyPriorityQuietWindow()) return;
+    if (!self.enableGlobalAutomation || !self.enableAutoGoldenBean || !isWithinTaskActiveHours() || isEnergyPriorityQuietWindow()) return;
     PSDJsBridge *bridge = [self effectiveGoldenBeanBridge];
     if (!bridge) return;
     afGbEnsureDayState();
@@ -12395,7 +12538,7 @@ static BOOL afGbIsHardBlockedTask(NSString *cfgType, NSString *taskId, NSString 
 }
 
 - (void)startGoldenBeanMiner {
-    if (!self.enableAutoGoldenBean || !isWithinTaskActiveHours()) {
+    if (!self.enableGlobalAutomation || !self.enableAutoGoldenBean || !isWithinTaskActiveHours()) {
         [self finishGoldenBeanRoundAndSyncOrchard];
         return;
     }
@@ -12420,7 +12563,7 @@ static BOOL afGbIsHardBlockedTask(NSString *cfgType, NSString *taskId, NSString 
 }
 
 - (void)executeNextGoldenBeanTask {
-    if (!self.enableAutoGoldenBean || !isWithinTaskActiveHours()) {
+    if (!self.enableGlobalAutomation || !self.enableAutoGoldenBean || !isWithinTaskActiveHours()) {
         sGbTaskQueueRunning = NO;
         [self finishGoldenBeanRoundAndSyncOrchard];
         return;
@@ -12469,7 +12612,7 @@ static BOOL afGbIsHardBlockedTask(NSString *cfgType, NSString *taskId, NSString 
     NSString *title = item[@"title"] ?: taskId;
     NSString *unit = item[@"unit"] ?: @"金豆";
     NSString *jumpUrl = item[@"jumpUrl"] ?: @"";
-    NSString *uid = self.myUserId.length ? self.myUserId : ([[NSUserDefaults standardUserDefaults] stringForKey:@"lastKnownUserId"] ?: @"");
+    NSString *uid = self.myUserId.length ? self.myUserId : ([self userStringForKey:@"lastKnownUserId"] ?: @"");
     double nextDelay = 1.6;
     
     if ([act isEqualToString:@"claim"]) {
@@ -12663,7 +12806,7 @@ static BOOL afGbIsHardBlockedTask(NSString *cfgType, NSString *taskId, NSString 
 }
 
 - (void)smashNextGoldenBeanEgg {
-    if (!self.enableAutoGoldenBean || sGbPendingEggLeft <= 0 || sGbEggDrawGuard <= 0) {
+    if (!self.enableGlobalAutomation || !self.enableAutoGoldenBean || sGbPendingEggLeft <= 0 || sGbEggDrawGuard <= 0) {
         if (sGbEggCountSum > 0) {
             sGbEarnedAnyBeans = YES;
             [self recordStage:[NSString stringWithFormat:@"金豆夺宝：金豆乐园砸蛋 %ld 次，共获得 %ld 支金豆", (long)sGbEggCountSum, (long)sGbEggBeansSum]];
@@ -12688,8 +12831,8 @@ static BOOL afGbIsHardBlockedTask(NSString *cfgType, NSString *taskId, NSString 
 }
 
 - (void)submitGoldenBeanMinerTrialFinish {
-    if (!sGbMinerTrialActive || !sGbMinerTrialTaskId.length) return;
-    NSString *uid = self.myUserId.length ? self.myUserId : ([[NSUserDefaults standardUserDefaults] stringForKey:@"lastKnownUserId"] ?: @"");
+    if (!self.enableGlobalAutomation || !sGbMinerTrialActive || !sGbMinerTrialTaskId.length) return;
+    NSString *uid = self.myUserId.length ? self.myUserId : ([self userStringForKey:@"lastKnownUserId"] ?: @"");
     NSString *outBiz = [NSString stringWithFormat:@"%@%lld", uid, sGbMinerTrialStartMs];
     sGbPendingMinerTrialAt = [[NSDate date] timeIntervalSince1970];
     [self sendGoldenBeanRpc:@"com.alipay.antieptask.finishTaskantorchard"
@@ -12915,7 +13058,7 @@ static BOOL afGbIsHardBlockedTask(NSString *cfgType, NSString *taskId, NSString 
 }
 
 - (void)handleGoldenBeanResponse:(NSDictionary *)dict respId:(NSString *)respId {
-    if (![dict isKindOfClass:NSDictionary.class] || !self.enableAutoGoldenBean) return;
+    if (!self.enableGlobalAutomation || ![dict isKindOfClass:NSDictionary.class] || !self.enableAutoGoldenBean) return;
     @try {
         afGbEnsureDayState();
         NSDictionary *resData = [dict[@"resData"] isKindOfClass:NSDictionary.class] ? dict[@"resData"] : dict;
@@ -13455,6 +13598,7 @@ static BOOL afGbIsHardBlockedTask(NSString *cfgType, NSString *taskId, NSString 
 }
 
 - (void)handleFarmResponse:(NSDictionary *)dict {
+    if (!self.enableGlobalAutomation || !self.enableAutoFarmTasks) return;
     if (![dict isKindOfClass:NSDictionary.class]) return;
     @try {
         initDailyTaskCache();
@@ -14133,22 +14277,21 @@ static const NSUInteger kOceanMaxCleanPerRound = 20;
         return;
     }
     id bridge = self.oceanBridge ?: self.jsBridge;
-    if (!self.enableCleanOcean || !bridge) {
+    if (!self.enableGlobalAutomation || !self.enableCleanOcean || !bridge) {
         if (oceanRunning) [self oceanStopWithReason:@"任务已停止或桥接不可用"];
         return;
     }
     
     NSString *today = getCurrentDateString();
-    NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
-    if (![[defaults stringForKey:@"oceanCleanedDate"] isEqualToString:today]) {
-        [defaults setObject:today forKey:@"oceanCleanedDate"];
-        [defaults setObject:@[] forKey:@"oceanCleanedFriendsToday"];
-        [defaults setBool:NO forKey:@"oceanLimitReachedToday"];
+    if (![[self userStringForKey:@"oceanCleanedDate"] isEqualToString:today]) {
+        [self setUserObject:today forKey:@"oceanCleanedDate"];
+        [self setUserObject:@[] forKey:@"oceanCleanedFriendsToday"];
+        [self setUserBool:NO forKey:@"oceanLimitReachedToday"];
     }
-    NSArray *cleanedArr = [defaults arrayForKey:@"oceanCleanedFriendsToday"] ?: @[];
+    NSArray *cleanedArr = [self userArrayForKey:@"oceanCleanedFriendsToday"] ?: @[];
     NSMutableSet *cleanedSet = [NSMutableSet setWithArray:cleanedArr];
-    if (cleanedSet.count >= 20 || ([defaults boolForKey:@"oceanLimitReachedToday"] && cleanedSet.count >= 20)) {
-        [defaults setBool:YES forKey:@"oceanLimitReachedToday"];
+    if (cleanedSet.count >= 20 || ([self userBoolForKey:@"oceanLimitReachedToday" defaultValue:NO] && cleanedSet.count >= 20)) {
+        [self setUserBool:YES forKey:@"oceanLimitReachedToday"];
         [self recordStage:@"神奇海洋：今日已帮满 20 位好友清理，已达每日上限"];
         oceanRunning = NO;
         oceanCurrentUserId = nil;
@@ -14186,13 +14329,14 @@ static const NSUInteger kOceanMaxCleanPerRound = 20;
     
     [self cleanFriendsOcean:nextUid];
     
+    NSUInteger epoch = self.accountEpoch;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(4 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        if (oceanRunning && token == oceanRequestToken) {
+        if (oceanRunning && token == oceanRequestToken && self.accountEpoch == epoch) {
             oceanRunning = NO;
             oceanCurrentUserId = nil;
             double delaySec = 1.8 + (arc4random_uniform(1400) / 1000.0);
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delaySec * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                if (self.enableCleanOcean) [self oceanSendNext];
+                if (self.enableGlobalAutomation && self.accountEpoch == epoch && self.enableCleanOcean) [self oceanSendNext];
             });
         }
     });
@@ -14201,22 +14345,21 @@ static const NSUInteger kOceanMaxCleanPerRound = 20;
 static BOOL oceanPlanLoggedThisRound = NO;
 
 -(void)scanOceanForFriends:(NSArray<NSString *> *)friendIds {
-    if (!self.enableCleanOcean || !friendIds.count) return;
+    if (!self.enableGlobalAutomation || !self.enableCleanOcean || !friendIds.count) return;
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
         oceanQueue = [NSMutableArray array];
     });
     
     NSString *today = getCurrentDateString();
-    NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
-    if (![[defaults stringForKey:@"oceanCleanedDate"] isEqualToString:today]) {
-        [defaults setObject:today forKey:@"oceanCleanedDate"];
-        [defaults setObject:@[] forKey:@"oceanCleanedFriendsToday"];
-        [defaults setBool:NO forKey:@"oceanLimitReachedToday"];
+    if (![[self userStringForKey:@"oceanCleanedDate"] isEqualToString:today]) {
+        [self setUserObject:today forKey:@"oceanCleanedDate"];
+        [self setUserObject:@[] forKey:@"oceanCleanedFriendsToday"];
+        [self setUserBool:NO forKey:@"oceanLimitReachedToday"];
     }
-    NSArray *cleanedArr = [defaults arrayForKey:@"oceanCleanedFriendsToday"] ?: @[];
+    NSArray *cleanedArr = [self userArrayForKey:@"oceanCleanedFriendsToday"] ?: @[];
     NSMutableSet *cleanedSet = [NSMutableSet setWithArray:cleanedArr];
-    if (cleanedSet.count >= 20 || ([defaults boolForKey:@"oceanLimitReachedToday"] && cleanedSet.count >= 20)) return;
+    if (cleanedSet.count >= 20 || ([self userBoolForKey:@"oceanLimitReachedToday" defaultValue:NO] && cleanedSet.count >= 20)) return;
     
     NSUInteger added = 0;
     for (NSString *uid in friendIds) {
@@ -14238,7 +14381,7 @@ static BOOL oceanPlanLoggedThisRound = NO;
 }
 
 -(void)queryRankPage:(NSInteger)startIndex {
-    if (!self.enableAutoCollect || !self.jsBridge) return;
+    if ((!self.enableAutoCollect && !waterFriendRefreshPending) || !self.jsBridge) return;
     NSString *version = @"20241025";
     NSString *timeStamp = [NSString stringWithFormat:@"%ld",(long)[[NSDate date] timeIntervalSince1970]*1000];
     NSString *randNum = [AntForestManager getNumberRandom:16];
@@ -14325,17 +14468,22 @@ static BOOL oceanPlanLoggedThisRound = NO;
 }
 
 
-// 每隔300秒一次
+// 每隔300秒一次（统一进入全局单轨串行调度器，严格无并行）
 -(void)autoCollectBubbles {
     [self autoCollectBubblesWithRush:NO];
 }
 
 -(void)autoCollectBubblesWithRush:(BOOL)isRush {
+    if (!self.enableGlobalAutomation) return;
+    [self enqueueFullAutomationCycleWithRush:isRush reason:isRush ? @"定时/黄金档全速扫描" : @"周期巡检扫描"];
+}
+
+-(void)runForestEnergyScanOnlyWithRush:(BOOL)isRush {
     @try {
         [self checkAndResetTodayEnergyIfNeeded];
         [self probeAndRestoreBridges];
-        if (!self.enableAutoCollect || (!self.jsBridge && !self.oceanBridge)) {
-            [self recordStage:[NSString stringWithFormat:@"诊断 · 收取未启动：自动收取=%d，森林桥接=%d，海洋桥接=%d", self.enableAutoCollect, self.jsBridge != nil, self.oceanBridge != nil]];
+        if (!self.enableGlobalAutomation || !self.enableAutoCollect || (!self.jsBridge && !self.oceanBridge)) {
+            [self recordStage:[NSString stringWithFormat:@"诊断 · 收取未启动：总开关=%d，自动收取=%d，森林桥接=%d，海洋桥接=%d", self.enableGlobalAutomation, self.enableAutoCollect, self.jsBridge != nil, self.oceanBridge != nil]];
             return;
         }
         [self collectMaturedWaitingBubbles];
@@ -14383,12 +14531,7 @@ static BOOL oceanPlanLoggedThisRound = NO;
             }
         }
         if (self.lastPkInteractionTime > 0 && now - self.lastPkInteractionTime < kPkInteractionAvoidanceDuration) {
-            [self recordStage:@"诊断 · 收取延后：用户正在浏览PK榜，5秒后自动重试"];
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                if (self.enableAutoCollect && !self.isScanRunning && self.jsBridge) {
-                    [self autoCollectBubblesWithRush:isRush];
-                }
-            });
+            [self recordStage:@"诊断 · 收取延后：用户正在浏览PK榜，本轮延后"];
             return;
         }
         self.lastScanStartTime = now;
@@ -14426,7 +14569,9 @@ static BOOL oceanPlanLoggedThisRound = NO;
             }
         }
         NSUInteger cycle = collectionCycle;
-        selfPriorityPending = self.enableSelfCollect && (self.jsBridge != nil);
+        NSUInteger epoch = self.accountEpoch;
+        BOOL needQueryMyHome = (self.enableSelfCollect || self.enableCollectWateringBubbles) && (self.jsBridge != nil);
+        selfPriorityPending = needQueryMyHome;
         selfPriorityCycle = cycle;
         [deferredFriendRankIds removeAllObjects];
         deferredRankedFriendIds = nil;
@@ -14437,56 +14582,63 @@ static BOOL oceanPlanLoggedThisRound = NO;
             } else {
                 [sDoubleCollectCheckedUsers removeAllObjects];
             }
+            if (sSkippedWateringBids) {
+                [sSkippedWateringBids removeAllObjects];
+            }
         }
         [shieldReportedFriendsInRound removeAllObjects];
-        [self recordStage:isMorningRush ? @"⚡️ 早间黄金时段：全速全量扫描好友能量" : @"本轮扫描开始"];
+        [self recordStage:isMorningRush ? @"⚡️ 早间黄金时段：全速顺序扫描好友能量" : @"本轮森林能量扫描开始"];
 
-        // 1. 发起全量好友排行榜查询（早间黄金时段绝对 0 延迟秒级触发！）
-        static NSDate *lastRankFetchedDate = nil;
+        // 1. 严格顺序：若开启收取自己能量或好友浇水球收取，先查本人首页，待本人收取后再查排行与找能量；否则直接查排行与找能量
         BOOL isAppInBackground = ([UIApplication sharedApplication].applicationState != UIApplicationStateActive);
-        BOOL hasCooldownPassed = (!lastRankFetchedDate || [[NSDate date] timeIntervalSinceDate:lastRankFetchedDate] > 120);
         BOOL isInteractingWithPk = (self.lastPkInteractionTime > 0 && (now - self.lastPkInteractionTime < 25.0));
-
         BOOL needsRankFetch = !isInteractingWithPk && (
                               isMorningRush || (self.friendsRank.count == 0) ||
-                              (hasCooldownPassed && (isAppInBackground || (self.enableAutoRevive && isWithinReviveHours() && reviveDailyCount() < 6))));
-        if (self.enableAutoCollect && needsRankFetch && self.jsBridge) {
-            lastRankFetchedDate = [NSDate date];
+                              (afThrottleReady(@"rankFetch", 120.0) && (isAppInBackground || (self.enableAutoRevive && isWithinReviveHours() && reviveDailyCount() < 6))));
+
+        if (needQueryMyHome) {
+            dispatch_async(globalSerialQueueQuery, ^{
+                if (self.enableGlobalAutomation && self.accountEpoch == epoch) {
+                    [[AntForestManager sharedInstance] queryMyBubbles];
+                }
+            });
+            if (needsRankFetch) {
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1600 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
+                    if (self.enableGlobalAutomation && self.accountEpoch == epoch && self.enableAutoCollect && cycle == collectionCycle && self.isScanRunning) {
+                        [self queryTotalRank];
+                    }
+                });
+            }
+        } else if (self.enableAutoCollect && needsRankFetch && self.jsBridge) {
             if (isMorningRush) {
-                // 0ms 延迟，首位直接入队发出！
                 [self queryTotalRank];
             } else {
                 dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(150 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
-                    if (self.enableAutoCollect && cycle == collectionCycle && self.isScanRunning) {
+                    if (self.enableGlobalAutomation && self.accountEpoch == epoch && self.enableAutoCollect && cycle == collectionCycle && self.isScanRunning) {
                         [self queryTotalRank];
                     }
                 });
             }
         }
 
-        // 2. 发起本人首页能量查询
-        if (self.enableSelfCollect && self.jsBridge) {
-            dispatch_async(globalSerialQueueQuery, ^{
-                [[AntForestManager sharedInstance] queryMyBubbles];
-            });
-        }
-
-        // 3. 找能量续查调度
+        // 2. 找能量续查调度（本人优先结束后或超时释放后顺延推进）
         if (self.jsBridge) {
             if (selfPriorityPending) {
                 dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                    [self releaseSelfPriorityForCycle:cycle reason:@"本人首页回包超时"];
+                    if (self.enableGlobalAutomation && self.accountEpoch == epoch) {
+                        [self releaseSelfPriorityForCycle:cycle reason:@"本人首页回包超时"];
+                    }
                 });
             } else {
                 dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(350 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
-                    if (self.enableAutoCollect && cycle == collectionCycle && self.isScanRunning) {
+                    if (self.enableGlobalAutomation && self.accountEpoch == epoch && self.enableAutoCollect && cycle == collectionCycle && self.isScanRunning) {
                         [self startTakeLookContinuation];
                     }
                 });
             }
         } else {
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                if (self.isScanRunning && cycle == collectionCycle) {
+                if (self.isScanRunning && cycle == collectionCycle && self.accountEpoch == epoch) {
                     self.isScanRunning = NO;
                     takeLookRunning = NO;
                     [self recordStage:@"本轮海洋扫描完成"];
@@ -14494,403 +14646,9 @@ static BOOL oceanPlanLoggedThisRound = NO;
             });
         }
 
-        // 4. 日常任务严格串行编排（绝不并行撑爆手机运存；零点 00:00~00:30 与早间 07:00~07:30 绝对静默，100% 优先收能量）
-        // 三级智能调度：
-        //   模式 0（每日首轮全量）：完整串行跑完 12 个模块，单步宽容等待至 3.5 分钟且确保尾步彻底清空。
-        //   模式 1（静默查漏补缺）：若首轮实际执行过大批任务/跨模块解锁或存在超时模块，15~25 分钟后自动静默复核补漏（最多 2 次，无漏网任务则零日志通过）。
-        //   模式 2（低频新任务静默侦察）：封板后常规 10 分钟循环只收能量与喂小鸡；仅每隔 >= 4 小时（每日最多 2 次）对动态任务模块做一次静默轻检，没新任务零日志，有新任务立即自动做完。
-        void (^scheduleSerialRoutineModules)(void) = ^{
-            if (!self.enableAutoCollect) return;
-            if (isEnergyPriorityQuietWindow()) {
-                return;
-            }
-            if (!isWithinTaskActiveHours()) {
-                return;
-            }
-            NSTimeInterval nowSec = [[NSDate date] timeIntervalSince1970];
-            NSString *today = getCurrentDateString();
-            NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
-            if (!sLastRoutineActiveDay.length) {
-                sLastRoutineActiveDay = [defaults stringForKey:@"serialRoutineLastActiveDay"];
-            }
-            if (!sLastRoutineCompletedDay.length) {
-                sLastRoutineCompletedDay = [defaults stringForKey:@"serialRoutineCompletedDay"];
-            }
-            if (sLastSerialRoutineCompletedAt <= 0) {
-                sLastSerialRoutineCompletedAt = [defaults doubleForKey:@"serialRoutineLastCompletedAt"];
-            }
-            if (sSerialRoutineStartedAt <= 0) {
-                sSerialRoutineStartedAt = [defaults doubleForKey:@"serialRoutineLastStartedAt"];
-            }
-            if (!sSerialGapFillDay.length) {
-                sSerialGapFillDay = [defaults stringForKey:@"serialRoutineGapFillDay"];
-                if ([sSerialGapFillDay isEqualToString:today]) {
-                    sSerialGapFillPending = [defaults boolForKey:@"serialRoutineGapFillPending"];
-                    sSerialGapFillCountToday = [defaults integerForKey:@"serialRoutineGapFillCount"];
-                }
-            }
-            if (![sSerialGapFillDay isEqualToString:today]) {
-                sSerialGapFillDay = [today copy];
-                sSerialGapFillPending = NO;
-                sSerialGapFillCountToday = 0;
-                sManorSkippedInRound1 = NO;
-            }
-            if (!sSerialScoutDay.length) {
-                sSerialScoutDay = [defaults stringForKey:@"serialRoutineScoutDay"];
-                if ([sSerialScoutDay isEqualToString:today]) {
-                    sSerialScoutCountToday = [defaults integerForKey:@"serialRoutineScoutCount"];
-                    sLastSerialScoutAt = [defaults doubleForKey:@"serialRoutineLastScoutAt"];
-                }
-            }
-            if (![sSerialScoutDay isEqualToString:today]) {
-                sSerialScoutDay = [today copy];
-                sSerialScoutCountToday = 0;
-                sLastSerialScoutAt = 0;
-            }
-            
-            // 长时间真后台看门狗：单轮全量 12 模块（单步最宽 3.5 分钟）总看门狗设为 25 分钟（1500 秒），绝不把仍在运行的上一轮强行重置导致重叠狂刷
-            if (sSerialRoutineRunning && (nowSec - sSerialRoutineStartedAt > 1500.0)) {
-                sSerialRoutineRunning = NO;
-                sSerialRoutineSilentScout = NO;
-                sVitalityRefreshPending = NO;
-                sSerialRoutineRunToken++;
-            }
-            if (sSerialRoutineRunning) return;
-            
-            NSInteger runMode = 0; // 0=首轮全量, 1=静默补漏复核, 2=低频新任务静默侦察
-            BOOL isNewActiveDay = ![sLastRoutineActiveDay isEqualToString:today];
-            if ([sLastRoutineCompletedDay isEqualToString:today]) {
-                NSTimeInterval lastFinishAnchor = MAX(sLastSerialRoutineCompletedAt, sLastSerialScoutAt);
-                if (sSerialGapFillPending && sSerialGapFillCountToday < 2) {
-                    if (lastFinishAnchor > 0 && (nowSec - lastFinishAnchor < sSerialGapFillMinWaitSec)) {
-                        return;
-                    }
-                    if (sSerialRoutineStartedAt > 0 && (nowSec - sSerialRoutineStartedAt < 600.0)) {
-                        return;
-                    }
-                    runMode = 1;
-                } else {
-                    // 今日已全量清空：常规 10 分钟循环直接跳过！仅每隔 >= 4 小时（每日最多 2 次）静默侦察午后/晚间新刷出的限时任务
-                    if (sSerialScoutCountToday >= 2) {
-                        return;
-                    }
-                    if (lastFinishAnchor > 0 && (nowSec - lastFinishAnchor < 14400.0)) {
-                        return;
-                    }
-                    if (sSerialRoutineStartedAt > 0 && (nowSec - sSerialRoutineStartedAt < 600.0)) {
-                        return;
-                    }
-                    runMode = 2;
-                }
-            } else {
-                // 若今天首轮中途意外未跑完（如被风控/静默期/闪退打断），最少间隔 5 分钟后自动续跑补完今日这一轮
-                if (!isNewActiveDay && sSerialRoutineStartedAt > 0 && (nowSec - sSerialRoutineStartedAt < 300.0)) return;
-                runMode = 0;
-            }
-            
-            sSerialRoutineRunning = YES;
-            sSerialRoutineStartedAt = nowSec;
-            sSerialRoutineSilentScout = (runMode != 0);
-            sSerialRoutineHadWork = NO;
-            sSerialRoutineHitRefreshCap = NO;
-            NSUInteger myRunToken = ++sSerialRoutineRunToken;
-            if (runMode == 0) {
-                sManorSkippedInRound1 = (self.enableAutoManor && isManorRiskRestricted());
-                [defaults setDouble:nowSec forKey:@"serialRoutineLastStartedAt"];
-                if (isNewActiveDay) {
-                    sLastRoutineActiveDay = [today copy];
-                    [defaults setObject:today forKey:@"serialRoutineLastActiveDay"];
-                    [self recordStage:[NSString stringWithFormat:@"日常任务：%@活跃期开启，按顺序逐项串行调度（能量雨 → 打地鼠 → 光盘 → 蚂蚁庄园 → 金豆夺宝 → 芭芭农场 → 领奖励 → 森林寻宝 → 新版保护地 → 神奇海洋 → AI摸鱼 → 神奇物种）...", getTaskActiveStartTimeString()]];
-                }
-                [defaults synchronize];
-            }
-            
-            NSMutableArray<dispatch_block_t> *steps = [NSMutableArray array];
-            if (runMode == 0) {
-                if (self.enableAutoRain) {
-                    [steps addObject:^{
-                        [self runBackgroundEnergyRainWithForce:YES];
-                    }];
-                }
-                if (self.enableAutoEarn) {
-                    [steps addObject:^{
-                        [self runBackgroundWhackMoleWithForce:YES];
-                    }];
-                }
-                if (self.enableAutoEcoLife) {
-                    [steps addObject:^{
-                        [self runBackgroundEcoLifeWithForce:YES];
-                    }];
-                }
-                // 蚂蚁庄园独立走专属 RPC（不占用 vitalityTaskQueue），提前调度确保真后台每次都能稳定触发喂食/雇佣/小课堂
-                if (self.enableAutoManor) {
-                    [steps addObject:^{
-                        [self checkAndRunManorAutomations];
-                    }];
-                    // 蚂蚁庄园装扮抽抽乐作为紧随其后的独立串行步骤：先日常池（含新解锁任务复刷），彻底结束后再 IP 池，绝不与其他模块交错
-                    [steps addObject:^{
-                        [self runManorDrawMachineBackground];
-                    }];
-                }
-            } else if (runMode == 1 && self.enableAutoManor && sManorSkippedInRound1 && !isManorRiskRestricted()) {
-                // 若首轮期间庄园恰巧在风控冷却中而跳过，补漏时自动补跑一次庄园日常与装扮抽抽乐
-                sManorSkippedInRound1 = NO;
-                [steps addObject:^{
-                    [self checkAndRunManorAutomations];
-                }];
-                [steps addObject:^{
-                    [self runManorDrawMachineBackground];
-                }];
-            }
-            // 金豆夺宝安排在芭芭农场之前：零消耗先攒支金豆，紧接着芭芭农场直接解锁抽抽乐攒豆档位与抽奖闭环
-            if (self.enableAutoGoldenBean) {
-                [steps addObject:^{
-                    [self runGoldenBeanAutomationWithForce:YES];
-                }];
-            }
-            // 芭芭农场提前至蚂蚁庄园后优先调度，避免排在最后被绿洲乐园/海洋长耗时任务挤占
-            if (self.enableAutoFarmTasks) {
-                [steps addObject:^{
-                    [self queryFarmTaskListWithForce:YES];
-                }];
-            }
-            if (self.enableAutoRewardTasks) {
-                [steps addObject:^{
-                    [self queryVitalityTaskListWithForce:YES];
-                }];
-                [steps addObject:^{
-                    [self queryLotteryTaskListWithForce:YES];
-                }];
-                [steps addObject:^{
-                    [self queryLeyuanTaskListWithForce:YES];
-                }];
-                // 领奖励与绿洲乐园跑完后补一次阶梯大奖终审，确保 12/12 解锁的 +40g / +60g / +100g 直接在首页自动领完
-                if (runMode == 0) {
-                    [steps addObject:^{
-                        [self queryVitalityTaskListWithForce:YES];
-                        [self claimVitalityStageAwardsIfNeeded];
-                    }];
-                } else {
-                    [steps addObject:^{
-                        if (sSerialRoutineHadWork) {
-                            [self claimVitalityStageAwardsIfNeeded];
-                        }
-                    }];
-                }
-            }
-            if (self.enableAutoPatrolNew) {
-                [steps addObject:^{
-                    [self queryMonopolyTaskListWithForce:YES];
-                }];
-            }
-            if (runMode == 0 && self.enableCleanOcean) {
-                [steps addObject:^{
-                    [self cleanMyOceanThoroughly];
-                    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                        [self queryOceanFriendList];
-                    });
-                }];
-            }
-            if (self.enableAutoOceanTasks) {
-                [steps addObject:^{
-                    [self queryOceanTaskListWithForce:YES];
-                }];
-            }
-            if (self.enableAutoAIFish) {
-                [steps addObject:^{
-                    [self queryAIFishTaskListWithForce:YES];
-                }];
-            }
-            if (self.enableAutoDodoTasks) {
-                [steps addObject:^{
-                    [self queryDodoTaskListWithForce:YES];
-                }];
-            }
-            
-            if (!steps.count) {
-                sSerialRoutineRunning = NO;
-                sSerialRoutineSilentScout = NO;
-                return;
-            }
-            
-            __block void (^runStepAtIndex)(NSUInteger);
-            __block NSUInteger sWaitingStepIdx = NSNotFound;
-            __block NSTimeInterval sWaitingStepSince = 0;
-            __block BOOL anyStepTimedOut = NO;
-            __weak typeof(self) weakSelf = self;
-            runStepAtIndex = ^(NSUInteger idx) {
-                void (^keepStepAlive)(NSUInteger) = runStepAtIndex;
-                (void)keepStepAlive;
-                __strong typeof(weakSelf) strongSelf = weakSelf;
-                if (!strongSelf || myRunToken != sSerialRoutineRunToken || !strongSelf.enableAutoCollect || isEnergyPriorityQuietWindow() || isForestFriendRestricted()) {
-                    if (myRunToken == sSerialRoutineRunToken) {
-                        sSerialRoutineRunning = NO;
-                        sSerialRoutineSilentScout = NO;
-                    }
-                    runStepAtIndex = nil;
-                    return;
-                }
-                // 先等前一个模块（包括尾步！）的任务队列、装扮抽抽乐、金豆夺宝或 2.5s 自动刷新彻底跑完，单步最多宽容等待 210 秒（3.5 分钟），超时则记账供稍后静默补漏
-                if (vitalityTaskRunning || sVitalityRefreshPending || sManorDrawRunning || sGbRunning) {
-                    NSTimeInterval nowW = [[NSDate date] timeIntervalSince1970];
-                    if (sWaitingStepIdx != idx) {
-                        sWaitingStepIdx = idx;
-                        sWaitingStepSince = nowW;
-                    }
-                    if (nowW - sWaitingStepSince < 210.0) {
-                        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(4 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                            if (runStepAtIndex) runStepAtIndex(idx);
-                        });
-                        return;
-                    }
-                    anyStepTimedOut = YES;
-                    sVitalityRefreshPending = NO;
-                    sManorDrawRunning = NO;
-                    sGbRunning = NO;
-                }
-                if (idx >= steps.count) {
-                    if (myRunToken == sSerialRoutineRunToken) {
-                        sSerialRoutineRunning = NO;
-                        sSerialRoutineSilentScout = NO;
-                        NSString *doneDay = getCurrentDateString();
-                        NSTimeInterval doneNow = [[NSDate date] timeIntervalSince1970];
-                        NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
-                        if (runMode == 0) {
-                            sLastSerialRoutineCompletedAt = doneNow;
-                            sLastRoutineCompletedDay = [doneDay copy];
-                            BOOL needGapFill = (anyStepTimedOut || sSerialRoutineHitRefreshCap || sSerialRoutineHadWork || sManorSkippedInRound1);
-                            sSerialGapFillDay = [doneDay copy];
-                            sSerialGapFillPending = needGapFill;
-                            sSerialGapFillCountToday = 0;
-                            sSerialGapFillMinWaitSec = (anyStepTimedOut || sSerialRoutineHitRefreshCap) ? 900.0 : 1500.0;
-                            [ud setDouble:sLastSerialRoutineCompletedAt forKey:@"serialRoutineLastCompletedAt"];
-                            [ud setObject:doneDay forKey:@"serialRoutineCompletedDay"];
-                            [ud setObject:doneDay forKey:@"serialRoutineGapFillDay"];
-                            [ud setBool:needGapFill forKey:@"serialRoutineGapFillPending"];
-                            [ud setInteger:0 forKey:@"serialRoutineGapFillCount"];
-                            [ud synchronize];
-                            if (anyStepTimedOut || sSerialRoutineHitRefreshCap) {
-                                [strongSelf recordStage:@"日常任务：今日首轮已结束（含多批次/长耗时模块），15 分钟后将自动静默补漏未完成任务；其余循环仅收能量、清理海洋与照看小鸡"];
-                            } else if (needGapFill) {
-                                [strongSelf recordStage:@"日常任务：今日首轮全量任务已完成，25 分钟后将静默复核补漏 1 次；其余循环仅保留收能量、清理海洋与照看小鸡，并在午后/晚间低频静默侦察新任务"];
-                            } else {
-                                [strongSelf recordStage:[NSString stringWithFormat:@"日常任务：今日全量模块任务已完成，后续循环仅保留收能量、神奇海洋（清垃圾/收海洋能量）与蚂蚁庄园照看（喂小鸡/防偷吃/补雇），并在午后/晚间低频静默侦察新任务（次日 %@ 自动开启新一轮）", getTaskActiveStartTimeString()]];
-                            }
-                        } else if (runMode == 1) {
-                            sLastSerialRoutineCompletedAt = doneNow;
-                            sSerialGapFillDay = [doneDay copy];
-                            sSerialGapFillCountToday++;
-                            if ((anyStepTimedOut || sSerialRoutineHitRefreshCap || sSerialRoutineHadWork) && sSerialGapFillCountToday < 2) {
-                                sSerialGapFillPending = YES;
-                                sSerialGapFillMinWaitSec = 1200.0;
-                                [strongSelf recordStage:@"日常任务：静默补漏已补做残留/新解锁任务，20 分钟后将做最后 1 次确认"];
-                            } else {
-                                sSerialGapFillPending = NO;
-                                if (sSerialRoutineHadWork) {
-                                    [strongSelf recordStage:@"日常任务：静默补漏已清空残留任务，今日全量任务已完成；后续仅收能量与照看小鸡，并低频静默侦察新任务"];
-                                }
-                            }
-                            [ud setDouble:sLastSerialRoutineCompletedAt forKey:@"serialRoutineLastCompletedAt"];
-                            [ud setObject:doneDay forKey:@"serialRoutineGapFillDay"];
-                            [ud setBool:sSerialGapFillPending forKey:@"serialRoutineGapFillPending"];
-                            [ud setInteger:sSerialGapFillCountToday forKey:@"serialRoutineGapFillCount"];
-                            [ud synchronize];
-                        } else {
-                            sSerialScoutDay = [doneDay copy];
-                            sSerialScoutCountToday++;
-                            sLastSerialScoutAt = doneNow;
-                            [ud setObject:doneDay forKey:@"serialRoutineScoutDay"];
-                            [ud setInteger:sSerialScoutCountToday forKey:@"serialRoutineScoutCount"];
-                            [ud setDouble:doneNow forKey:@"serialRoutineLastScoutAt"];
-                            [ud synchronize];
-                            if (sSerialRoutineHadWork) {
-                                [strongSelf recordStage:@"日常任务：静默侦察发现并已自动完成新刷出的任务与奖励"];
-                            }
-                        }
-                    }
-                    runStepAtIndex = nil;
-                    return;
-                }
-                sWaitingStepIdx = NSNotFound;
-                sWaitingStepSince = 0;
-                sVitalityAutoRefreshRounds = 0;
-                sFarmAutoRefreshRounds = 0;
-                sVitalityRefreshPending = NO;
-                dispatch_block_t stepBlock = steps[idx];
-                if (stepBlock) stepBlock();
-                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(4 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                    if (runStepAtIndex) runStepAtIndex(idx + 1);
-                });
-            };
-            runStepAtIndex(0);
-        };
-
-        if (isEnergyPriorityQuietWindow()) {
-            static NSTimeInterval sLastQuietWindowLog = 0;
-            NSTimeInterval nowQuiet = [[NSDate date] timeIntervalSince1970];
-            if (nowQuiet - sLastQuietWindowLog > 300.0) {
-                sLastQuietWindowLog = nowQuiet;
-                [self recordStage:@"⚡️ 能量成熟黄金时段（00:00~00:30 / 07:00~07:30）：日常任务完全静默，100% 优先收能量"];
-            }
-        } else {
-            // 彻底错峰防并发洪峰：必须等本轮收能量扫描（isScanRunning / takeLookRunning）彻底结束并静默 6 秒后，再依次启动庄园监控 → 复活低频探测 → 日常任务串行链
-            __block NSInteger waitScanAttempts = 0;
-            __block void (^schedulePostScanRoutines)(void) = nil;
-            __weak typeof(self) weakSelfPost = self;
-            void (^retainedSerialScheduler)(void) = [scheduleSerialRoutineModules copy];
-            schedulePostScanRoutines = ^{
-                // 关键防闪退：入口先局部强持有自身与 retainedSerialScheduler，绝不允许在函数体中途释放自身导致捕获变量被 ARC 清零（EXC_BAD_ACCESS 0x10）
-                void (^keepPostAlive)(void) = schedulePostScanRoutines;
-                (void)keepPostAlive;
-                void (^localSerial)(void) = retainedSerialScheduler;
-                __strong typeof(weakSelfPost) strongSelf = weakSelfPost;
-                if (!strongSelf || !strongSelf.enableAutoCollect || isEnergyPriorityQuietWindow() || isForestFriendRestricted()) {
-                    schedulePostScanRoutines = nil;
-                    return;
-                }
-                if ((strongSelf.isScanRunning || takeLookRunning) && waitScanAttempts < 25) {
-                    waitScanAttempts++;
-                    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                        if (schedulePostScanRoutines) schedulePostScanRoutines();
-                    });
-                    return;
-                }
-                // 扫描结束后先静默 6 秒散热，再错峰触发后续低频模块
-                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(6.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                    if (!strongSelf.enableAutoCollect || isEnergyPriorityQuietWindow() || isForestFriendRestricted()) return;
-                    if (strongSelf.enableAutoManor) {
-                        [strongSelf runManorBackgroundMonitor];
-                    }
-                    if (strongSelf.enableCleanOcean) {
-                        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                            if (!isEnergyPriorityQuietWindow() && !isForestFriendRestricted()) {
-                                [strongSelf runOceanBackgroundMonitor];
-                            }
-                        });
-                    }
-                    if (strongSelf.enableAutoRevive && isWithinReviveHours() && reviveDailyCount() < 6) {
-                        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                            if (!isForestFriendRestricted()) {
-                                [strongSelf scanFriendsForReviveViaRobFlag];
-                            }
-                        });
-                    }
-                    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(5.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                        if (localSerial && !isForestFriendRestricted()) {
-                            localSerial();
-                        }
-                    });
-                });
-                schedulePostScanRoutines = nil;
-            };
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                if (schedulePostScanRoutines) schedulePostScanRoutines();
-            });
-        }
-
-        // 5. 本轮扫描安全看门狗（适配类人防风控安全间隔，90 秒超时重置所有锁）
+        // 3. 本轮扫描安全看门狗（适配类人防风控安全间隔，90 秒超时重置所有锁）
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(90 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-            if (self.isScanRunning && cycle == collectionCycle) {
+            if (self.isScanRunning && cycle == collectionCycle && self.accountEpoch == epoch) {
                 self.isScanRunning = NO;
                 takeLookRunning = NO;
                 takeLookWaitingForFriend = NO;
@@ -14902,8 +14660,7 @@ static BOOL oceanPlanLoggedThisRound = NO;
         self.failedTimes++;
         
     } @catch (NSException *exception) {
-        // 捕获异常的代码
-        //FileLog(@"Exception caught: %@", exception);
+        self.isScanRunning = NO;
         [Tool Alert:[exception description]];
     }
 }
@@ -15041,11 +14798,12 @@ static BOOL oceanPlanLoggedThisRound = NO;
             logSaveQueue = dispatch_queue_create("com.antforest.logsave", DISPATCH_QUEUE_SERIAL);
         });
         NSArray *copyLogs = [arrLog copy];
+        NSString *logSaveKey = [self userDefaultsKey:@"logRecord"];
         dispatch_async(logSaveQueue, ^{
             @try {
                 NSData *data = [NSKeyedArchiver archivedDataWithRootObject:copyLogs requiringSecureCoding:NO error:nil];
-                if (data) {
-                    [[NSUserDefaults standardUserDefaults] setObject:data forKey:@"logRecord"];
+                if (data && logSaveKey.length) {
+                    [[NSUserDefaults standardUserDefaults] setObject:data forKey:logSaveKey];
                 }
             } @catch (NSException *e) {}
         });
@@ -15106,12 +14864,10 @@ static BOOL oceanPlanLoggedThisRound = NO;
             }
         }
         [self checkAndResetTodayEnergyIfNeeded];
-        NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
         self.totalCollectedEnergy += energy.integerValue;
         self.todayCollectedEnergy += energy.integerValue;
-        [defaults setInteger:self.totalCollectedEnergy forKey:@"totalCollectedEnergy"];
-        [defaults setInteger:self.todayCollectedEnergy forKey:@"todayCollectedEnergy"];
-        [defaults synchronize];
+        [self setUserInteger:self.totalCollectedEnergy forKey:@"totalCollectedEnergy"];
+        [self setUserInteger:self.todayCollectedEnergy forKey:@"todayCollectedEnergy"];
         BOOL isSelf = [userId isEqualToString:self.myUserId] || isAnimalEnergy;
         NSString *source = @"自己";
         if (isAnimalEnergy) {
@@ -15137,7 +14893,7 @@ static BOOL oceanPlanLoggedThisRound = NO;
         // 对齐 Sesame-GR 能量双击卡机制：
         // 严禁无条件 350ms 重查好友主页（会将主页请求量翻倍引发风控）！仅当回包明确返回 canBeRobbedAgain == true 时，直接对该气泡补收一次
         BOOL canBeRobbedAgain = [bubble[@"canBeRobbedAgain"] respondsToSelector:@selector(boolValue)] ? [bubble[@"canBeRobbedAgain"] boolValue] : NO;
-        if (!isSelf && canBeRobbedAgain && userId.length > 0 && bubbleId.length > 0 && !isAnimalEnergy && self.enableAutoCollect && !isForestFriendRestricted()) {
+        if (!isSelf && canBeRobbedAgain && userId.length > 0 && bubbleId.length > 0 && !isAnimalEnergy && self.enableGlobalAutomation && self.enableAutoCollect && !isForestFriendRestricted()) {
             NSString *doubleKey = [NSString stringWithFormat:@"dbl:%@:%@", userId, bubbleId];
             BOOL shouldDouble = NO;
             @synchronized (self) {
@@ -15148,9 +14904,10 @@ static BOOL oceanPlanLoggedThisRound = NO;
                 }
             }
             if (shouldDouble) {
+                NSUInteger epoch = self.accountEpoch;
                 double dblDelay = 0.25 + (arc4random_uniform(200) / 1000.0);
                 dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(dblDelay * NSEC_PER_SEC)), globalSerialQueueCollect, ^{
-                    if (self.enableAutoCollect && !isForestFriendRestricted()) {
+                    if (self.enableGlobalAutomation && self.accountEpoch == epoch && self.enableAutoCollect && !isForestFriendRestricted()) {
                         [[AntForestManager sharedInstance] collectBubbles:userId bubblesId:bubbleId];
                     }
                 });
@@ -15209,21 +14966,21 @@ static BOOL oceanPlanLoggedThisRound = NO;
     sSerialRoutineSilentScout = NO;
     sSerialRoutineStartedAt = 0;
     sSerialRoutineRunToken++;
-    [[NSUserDefaults standardUserDefaults] removeObjectForKey:@"forestFriendRiskCooldownUntil"];
-    [[NSUserDefaults standardUserDefaults] removeObjectForKey:@"manorRiskCooldownUntil"];
-    [[NSUserDefaults standardUserDefaults] removeObjectForKey:@"serialRoutineLastStartedAt"];
-    [[NSUserDefaults standardUserDefaults] synchronize];
+    [self removeUserObjectForKey:@"forestFriendRiskCooldownUntil"];
+    [self removeUserObjectForKey:@"manorRiskCooldownUntil"];
+    [self removeUserObjectForKey:@"serialRoutineLastStartedAt"];
     NSString *scope = (hadForest && hadManor) ? @"森林与蚂蚁庄园" : (hadManor ? @"蚂蚁庄园" : @"蚂蚁森林");
     [self recordStage:[NSString stringWithFormat:@"风控保护：已手动解除%@静默冷却，立即恢复正常调度...", scope]];
-    if (self.enableAutoCollect) {
+    NSUInteger epoch = self.accountEpoch;
+    if (self.enableGlobalAutomation && self.enableAutoCollect) {
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.2 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-            if (self.enableAutoCollect && !isForestFriendRestricted()) {
-                [self autoCollectBubbles];
+            if (self.enableGlobalAutomation && self.accountEpoch == epoch && self.enableAutoCollect && !isForestFriendRestricted()) {
+                [self enqueueFullAutomationCycleWithRush:NO reason:@"手动解除风控冷却恢复"];
             }
         });
-    } else if (hadManor && self.enableAutoManor) {
+    } else if (self.enableGlobalAutomation && hadManor && self.enableAutoManor) {
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.2 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-            if (self.enableAutoManor && !isManorRiskRestricted()) {
+            if (self.enableGlobalAutomation && self.accountEpoch == epoch && self.enableAutoManor && !isManorRiskRestricted()) {
                 [self checkAndRunManorAutomations];
             }
         });
@@ -15277,8 +15034,7 @@ static BOOL oceanPlanLoggedThisRound = NO;
     NSTimeInterval targetUntil = now + MAX(1800.0, duration);
     if (targetUntil > sForestFriendRiskCooldownUntil) {
         sForestFriendRiskCooldownUntil = targetUntil;
-        [[NSUserDefaults standardUserDefaults] setDouble:targetUntil forKey:@"forestFriendRiskCooldownUntil"];
-        [[NSUserDefaults standardUserDefaults] synchronize];
+        [self setUserObject:@(targetUntil) forKey:@"forestFriendRiskCooldownUntil"];
     }
     // 立刻硬中止所有好友与并发任务，绝不在风控告警后继续顶风发包！
     self.isScanRunning = NO;
@@ -15321,6 +15077,27 @@ static BOOL oceanPlanLoggedThisRound = NO;
         if ([args isKindOfClass:NSDictionary.class]) {
             NSDictionary *dict = args;
             NSDictionary *resData = [dict[@"resData"] isKindOfClass:NSDictionary.class] ? dict[@"resData"] : nil;
+
+            // 优先识别权威登录账号 UID（绝不被好友页 userBaseInfo 污染），发现切号时立即全量切换配置与内存状态
+            NSDictionary *authLoginBase = [resData[@"loginUserBaseInfo"] isKindOfClass:NSDictionary.class] ? resData[@"loginUserBaseInfo"] :
+                                          ([dict[@"loginUserBaseInfo"] isKindOfClass:NSDictionary.class] ? dict[@"loginUserBaseInfo"] : nil);
+            NSDictionary *authMyself = [resData[@"myself"] isKindOfClass:NSDictionary.class] ? resData[@"myself"] :
+                                       ([dict[@"myself"] isKindOfClass:NSDictionary.class] ? dict[@"myself"] : nil);
+            NSString *authoritativeUid = nil;
+            if (authLoginBase) {
+                authoritativeUid = [AntForestManager extractUserIdFromDictionary:authLoginBase] ?: authLoginBase[@"userId"];
+            }
+            if (![authoritativeUid isKindOfClass:NSString.class] || !authoritativeUid.length) {
+                if (authMyself) {
+                    authoritativeUid = [AntForestManager extractUserIdFromDictionary:authMyself] ?: authMyself[@"userId"];
+                }
+            }
+            if ([authoritativeUid isKindOfClass:NSString.class] && authoritativeUid.length) {
+                if (![authoritativeUid isEqualToString:self.activeProfileUserId]) {
+                    [self switchToUserId:authoritativeUid preservingBridge:self.jsBridge];
+                }
+            }
+
             NSString *respId = [NSString stringWithFormat:@"%@", dict[@"responseId"] ?: (dict[@"callbackId"] ?: @"")];
             NSString *opType = [NSString stringWithFormat:@"%@", dict[@"operationType"] ?: (resData[@"operationType"] ?: (self.lastRpcOperationType ?: @""))];
             NSString *resultCode = [NSString stringWithFormat:@"%@", resData[@"resultCode"] ?: dict[@"resultCode"] ?: resData[@"resultStatus"] ?: dict[@"resultStatus"] ?: @""];
@@ -15360,7 +15137,7 @@ static BOOL oceanPlanLoggedThisRound = NO;
             BOOL isOceanCleanResp = isOceanSilentResp || isOceanCleanOp || resData[@"cleanRewardVOS"] || resData[@"canClearFriendSeaToday"];
             
             if (isOceanCleanResp && ([resultCode isEqualToString:@"LIMIT_EXCEEDED"] || [resultCode isEqualToString:@"ACCESS_DENIED"] || [resultCode isEqualToString:@"FORBIDDEN"] || [memo containsString:@"拒绝"] || [memo containsString:@"代理"] || [memo containsString:@"风控"])) {
-                [[NSUserDefaults standardUserDefaults] setBool:YES forKey:@"oceanLimitReachedToday"];
+                [self setUserBool:YES forKey:@"oceanLimitReachedToday"];
                 [self recordStage:@"神奇海洋：收到服务端安全风险拦截，已自动熔断暂停本日清理（保护账号安全）"];
             }
             
@@ -15368,14 +15145,14 @@ static BOOL oceanPlanLoggedThisRound = NO;
             if (resData && isOceanCleanResp) {
                 NSNumber *canClearToday = resData[@"canClearFriendSeaToday"];
                 if ((canClearToday && [canClearToday boolValue] == NO) || isOceanLimit) {
-                    [[NSUserDefaults standardUserDefaults] setBool:YES forKey:@"oceanLimitReachedToday"];
+                    [self setUserBool:YES forKey:@"oceanLimitReachedToday"];
                     [self recordStage:@"神奇海洋：服务端确认今日海域清理已达上限（勤劳的你，明天见～）"];
                     [self oceanStopWithReason:nil];
                     return;
                 }
                 NSArray *rewards = resData[@"cleanRewardVOS"];
                 NSString *cleanedUid = nil;
-                NSString *selfUidOcean = self.myUserId.length ? self.myUserId : ([[NSUserDefaults standardUserDefaults] stringForKey:@"lastKnownUserId"] ?: @"");
+                NSString *selfUidOcean = self.myUserId.length ? self.myUserId : ([self userStringForKey:@"lastKnownUserId"] ?: @"");
                 if (oceanCurrentUserId.length > 0) {
                     cleanedUid = oceanCurrentUserId;
                 } else if ([resData[@"cleanedUserId"] isKindOfClass:NSString.class] && [resData[@"cleanedUserId"] length] > 0) {
@@ -15399,13 +15176,13 @@ static BOOL oceanPlanLoggedThisRound = NO;
                     if (!isSelfOcean) {
                         NSString *displayName = [self waterDisplayNameForUser:cleanedUid];
                         targetName = displayName.length ? [NSString stringWithFormat:@"好友“%@”", displayName] : @"好友";
-                        NSArray *cleanedArr = [[NSUserDefaults standardUserDefaults] arrayForKey:@"oceanCleanedFriendsToday"] ?: @[];
+                        NSArray *cleanedArr = [self userArrayForKey:@"oceanCleanedFriendsToday"] ?: @[];
                         NSMutableSet *cleanedSet = [NSMutableSet setWithArray:cleanedArr];
                         if (cleanedUid.length) [cleanedSet addObject:cleanedUid];
                         currentCleanedCount = cleanedSet.count;
-                        [[NSUserDefaults standardUserDefaults] setObject:cleanedSet.allObjects forKey:@"oceanCleanedFriendsToday"];
+                        [self setUserObject:cleanedSet.allObjects forKey:@"oceanCleanedFriendsToday"];
                         if (cleanedSet.count >= 20) {
-                            [[NSUserDefaults standardUserDefaults] setBool:YES forKey:@"oceanLimitReachedToday"];
+                            [self setUserBool:YES forKey:@"oceanLimitReachedToday"];
                             [self recordStage:[NSString stringWithFormat:@"神奇海洋：今日已帮满 20 位好友清理，已达每日上限"]];
                             [self oceanStopWithReason:nil];
                         }
@@ -15427,11 +15204,12 @@ static BOOL oceanPlanLoggedThisRound = NO;
                             [self recordStage:[NSString stringWithFormat:@"神奇海洋：清理自己的%@", name]];
                         }
                     }
+                    NSUInteger epoch = self.accountEpoch;
                     if (isSelfOcean) {
                         myOceanCleanCount++;
-                        if (myOceanCleanCount < 8) {
+                        if (self.enableGlobalAutomation && myOceanCleanCount < 8) {
                             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(600 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
-                                if (self.enableCleanOcean && (self.jsBridge || self.oceanBridge)) {
+                                if (self.enableGlobalAutomation && self.accountEpoch == epoch && self.enableCleanOcean && (self.jsBridge || self.oceanBridge)) {
                                     [self cleanMyOcean];
                                 }
                             });
@@ -15440,17 +15218,19 @@ static BOOL oceanPlanLoggedThisRound = NO;
                         oceanRunning = NO;
                         oceanCurrentUserId = nil;
                         oceanRequestToken++;
-                        double delaySec = 2.5 + (arc4random_uniform(1500) / 1000.0);
-                        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delaySec * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                            if (self.enableCleanOcean) [self oceanSendNext];
-                        });
+                        if (self.enableGlobalAutomation) {
+                            double delaySec = 2.5 + (arc4random_uniform(1500) / 1000.0);
+                            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delaySec * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                                if (self.enableGlobalAutomation && self.accountEpoch == epoch && self.enableCleanOcean) [self oceanSendNext];
+                            });
+                        }
                     }
                 } else if (!isSelfOcean && (oceanRunning || isOceanCleanOp || isOceanSilentResp)) {
                     NSString *displayName = [self waterDisplayNameForUser:cleanedUid];
                     NSString *name = displayName.length ? [NSString stringWithFormat:@"好友“%@”", displayName] : @"好友";
                     NSString *failMsg = resData[@"resultDesc"] ?: resData[@"resultMsg"] ?: dict[@"resultDesc"] ?: dict[@"resultMsg"] ?: @"海域暂无可清理垃圾，尝试下一位";
                     if ([failMsg containsString:@"上限"] || [failMsg containsString:@"已达"] || [failMsg containsString:@"20次"] || [resultCode isEqualToString:@"CLEAN_TIMES_EXCEED"] || [resultCode isEqualToString:@"USER_CLEAN_TIRED"] || [resultCode isEqualToString:@"HELP_CLEAN_LIMIT"]) {
-                        [[NSUserDefaults standardUserDefaults] setBool:YES forKey:@"oceanLimitReachedToday"];
+                        [self setUserBool:YES forKey:@"oceanLimitReachedToday"];
                         [self recordStage:[NSString stringWithFormat:@"神奇海洋：服务端确认今日清理已达上限（%@）", failMsg]];
                         [self oceanStopWithReason:nil];
                     } else {
@@ -15458,10 +15238,13 @@ static BOOL oceanPlanLoggedThisRound = NO;
                         oceanRunning = NO;
                         oceanCurrentUserId = nil;
                         oceanRequestToken++;
-                        double delaySec = 1.0 + (arc4random_uniform(800) / 1000.0);
-                        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delaySec * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                            if (self.enableCleanOcean) [self oceanSendNext];
-                        });
+                        if (self.enableGlobalAutomation) {
+                            NSUInteger epoch = self.accountEpoch;
+                            double delaySec = 1.0 + (arc4random_uniform(800) / 1000.0);
+                            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delaySec * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                                if (self.enableGlobalAutomation && self.accountEpoch == epoch && self.enableCleanOcean) [self oceanSendNext];
+                            });
+                        }
                     }
                 }
             }
@@ -15469,9 +15252,12 @@ static BOOL oceanPlanLoggedThisRound = NO;
                 oceanRunning = NO;
                 oceanCurrentUserId = nil;
                 oceanRequestToken++;
-                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                    if (self.enableCleanOcean) [self oceanSendNext];
-                });
+                if (self.enableGlobalAutomation) {
+                    NSUInteger epoch = self.accountEpoch;
+                    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                        if (self.enableGlobalAutomation && self.accountEpoch == epoch && self.enableCleanOcean) [self oceanSendNext];
+                    });
+                }
             }
             NSArray *list = nil;
             if ([resData isKindOfClass:NSDictionary.class]) {
@@ -15495,7 +15281,7 @@ static BOOL oceanPlanLoggedThisRound = NO;
             if (isOceanRespContext) {
                 NSString *oceanErrDesc = [NSString stringWithFormat:@"%@ %@", resData[@"resultDesc"] ?: @"", dict[@"errorMessage"] ?: @""];
                 if ([oceanErrDesc containsString:@"上限"]) {
-                    [[NSUserDefaults standardUserDefaults] setBool:YES forKey:@"oceanLimitReachedToday"];
+                    [self setUserBool:YES forKey:@"oceanLimitReachedToday"];
                     [self recordStage:[NSString stringWithFormat:@"神奇海洋：%@", resData[@"resultDesc"] ?: @"今日帮清理好友次数已达上限"]];
                     [self oceanStopWithReason:nil];
                 } else if ([oceanErrDesc containsString:@"访问被拒绝"] || [oceanErrDesc containsString:@"代理"] || [oceanErrDesc containsString:@"VPN"] || [oceanErrDesc containsString:@"风控"] || [oceanErrDesc containsString:@"过于频繁"] || [dict[@"error"] integerValue] == 3000) {
@@ -15505,7 +15291,7 @@ static BOOL oceanPlanLoggedThisRound = NO;
                 
                 // 对齐 Sesame-GR：解析 queryUserRanking / fillUserFlag 返回的 fillFlagVOList（仅收集 canClean == true 的好友）
                 NSArray *fillFlags = [resData[@"fillFlagVOList"] isKindOfClass:NSArray.class] ? resData[@"fillFlagVOList"] : ([dict[@"fillFlagVOList"] isKindOfClass:NSArray.class] ? dict[@"fillFlagVOList"] : nil);
-                if (fillFlags.count && ![[NSUserDefaults standardUserDefaults] boolForKey:@"oceanLimitReachedToday"]) {
+                if (self.enableGlobalAutomation && fillFlags.count && ![self userBoolForKey:@"oceanLimitReachedToday" defaultValue:NO]) {
                     NSMutableArray<NSString *> *cleanableFriends = [NSMutableArray array];
                     for (id f in fillFlags) {
                         if (![f isKindOfClass:NSDictionary.class]) continue;
@@ -15522,7 +15308,7 @@ static BOOL oceanPlanLoggedThisRound = NO;
                 }
                 // 对齐 Sesame-GR：若 queryUserRanking 返回 allRankingList 超过 20 位，按每 20 位分批调 fillUserFlag 探测后续好友的 canClean 标记
                 NSArray *allRank = [resData[@"allRankingList"] isKindOfClass:NSArray.class] ? resData[@"allRankingList"] : ([dict[@"allRankingList"] isKindOfClass:NSArray.class] ? dict[@"allRankingList"] : nil);
-                if (allRank.count > 20 && ![[NSUserDefaults standardUserDefaults] boolForKey:@"oceanLimitReachedToday"]) {
+                if (self.enableGlobalAutomation && self.enableCleanOcean && allRank.count > 20 && ![self userBoolForKey:@"oceanLimitReachedToday" defaultValue:NO]) {
                     NSMutableArray<NSString *> *extraIds = [NSMutableArray array];
                     for (NSUInteger i = 20; i < allRank.count && extraIds.count < 200; i++) {
                         id f = allRank[i];
@@ -15536,6 +15322,7 @@ static BOOL oceanPlanLoggedThisRound = NO;
                     if (bridge && extraIds.count) {
                         NSString *arg2 = (bridge == self.oceanBridge && self.oceanH5Url.length) ? self.oceanH5Url : ([self effectiveUrlForBridge:bridge] ?: @"https://render.alipay.com/p/yuyan/180020010001247580/home.html");
                         NSUInteger batchIndex = 0;
+                        NSUInteger epoch = self.accountEpoch;
                         for (NSUInteger start = 0; start < extraIds.count; start += 20) {
                             NSRange r = NSMakeRange(start, MIN(20, extraIds.count - start));
                             NSArray<NSString *> *batch = [extraIds subarrayWithRange:r];
@@ -15544,8 +15331,10 @@ static BOOL oceanPlanLoggedThisRound = NO;
                             NSString *batchJson = [[NSString alloc] initWithData:jsonData encoding:NSUTF8StringEncoding];
                             double delaySec = 1.2 + batchIndex * 1.5;
                             batchIndex++;
+                            sOceanFillBatchesPending++;
                             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delaySec * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                                if (!self.enableCleanOcean || [[NSUserDefaults standardUserDefaults] boolForKey:@"oceanLimitReachedToday"]) return;
+                                if (sOceanFillBatchesPending > 0) sOceanFillBatchesPending--;
+                                if (self.accountEpoch != epoch || !self.enableGlobalAutomation || !self.enableCleanOcean || [self userBoolForKey:@"oceanLimitReachedToday" defaultValue:NO]) return;
                                 if ([[NSDate date] timeIntervalSince1970] < sOceanRiskCooldownUntil) return;
                                 NSString *ts = [NSString stringWithFormat:@"%ld", (long)([[NSDate date] timeIntervalSince1970] * 1000)];
                                 NSString *rn = [AntForestManager getNumberRandom:15];
@@ -15560,10 +15349,10 @@ static BOOL oceanPlanLoggedThisRound = NO;
                 NSNumber *canClearFriendSeaToday = resData[@"canClearFriendSeaToday"] ?: resData[@"canCleanFriendSea"] ?: resData[@"canClearFriendSea"] ?: resData[@"canClearSea"];
                 NSInteger todayCleaned = [resData[@"todayCleanCount"] integerValue] ?: [resData[@"cleanedCount"] integerValue] ?: [resData[@"todayCleanedCount"] integerValue];
                 if ((canClearFriendSeaToday && [canClearFriendSeaToday boolValue] == NO) || todayCleaned >= 20) {
-                    [[NSUserDefaults standardUserDefaults] setBool:YES forKey:@"oceanLimitReachedToday"];
+                    [self setUserBool:YES forKey:@"oceanLimitReachedToday"];
                     [self recordStage:[NSString stringWithFormat:@"神奇海洋：服务端确认今日清理好友已达上限（%ld/20 位）", (long)MAX(20, todayCleaned)]];
                     [self oceanStopWithReason:nil];
-                } else {
+                } else if (self.enableGlobalAutomation) {
                     NSMutableArray<NSString *> *cleanableFriends = [NSMutableArray array];
                     for (id f in list) {
                         if ([f isKindOfClass:NSDictionary.class]) {
@@ -15665,7 +15454,7 @@ static BOOL oceanPlanLoggedThisRound = NO;
                 [self handlePvpRewardResponse:resData];
             }
             // 2) fillUserRobFlag 回包中的 canProtectBubble 复活检测（即使 transformResponseData 剥离 responseId 也能精准命中）
-            if (self.enableAutoRevive && isWithinReviveHours() && reviveDailyCount() < 6) {
+            if (self.enableGlobalAutomation && self.enableAutoRevive && isWithinReviveHours() && reviveDailyCount() < 6) {
                 NSArray *robFlagRank = [resData[@"friendRanking"] isKindOfClass:NSArray.class] ? resData[@"friendRanking"] : nil;
                 if (robFlagRank.count && !resData[@"pkRanking"] && !resData[@"pkDatas"] && !resData[@"energyChallengeRank"]) {
                     for (id rfObj in robFlagRank) {
@@ -15927,22 +15716,27 @@ static BOOL oceanPlanLoggedThisRound = NO;
                 [self handleManorResponse:dict ?: resData];
             }
             
-            // 自动识别本人ID（严格校验 NSDictionary 类型，避免能量雨等接口返回数字型 userEnergy 触发异常）
-            NSDictionary *resUserBase = [resData[@"userBaseInfo"] isKindOfClass:NSDictionary.class] ? resData[@"userBaseInfo"] : nil;
-            NSDictionary *dictUserBase = [dict[@"userBaseInfo"] isKindOfClass:NSDictionary.class] ? dict[@"userBaseInfo"] : nil;
-            NSDictionary *resUserEnergy = [resData[@"userEnergy"] isKindOfClass:NSDictionary.class] ? resData[@"userEnergy"] : nil;
-            NSDictionary *dictUserEnergy = [dict[@"userEnergy"] isKindOfClass:NSDictionary.class] ? dict[@"userEnergy"] : nil;
+            // 自动识别本人ID（仅信任权威字段 loginUserBaseInfo / 非好友本人首页，绝不把好友 UID 误写为本人 UID）
             NSDictionary *resLoginBase = [resData[@"loginUserBaseInfo"] isKindOfClass:NSDictionary.class] ? resData[@"loginUserBaseInfo"] : nil;
             NSDictionary *dictLoginBase = [dict[@"loginUserBaseInfo"] isKindOfClass:NSDictionary.class] ? dict[@"loginUserBaseInfo"] : nil;
-            NSDictionary *resCombineUserBase = ([resData[@"combineHandlerVOMap"] isKindOfClass:NSDictionary.class] && [resData[@"combineHandlerVOMap"][@"userInfo"] isKindOfClass:NSDictionary.class] && [resData[@"combineHandlerVOMap"][@"userInfo"][@"userBaseInfo"] isKindOfClass:NSDictionary.class]) ? resData[@"combineHandlerVOMap"][@"userInfo"][@"userBaseInfo"] : nil;
-            NSDictionary *dictCombineUserBase = ([dict[@"combineHandlerVOMap"] isKindOfClass:NSDictionary.class] && [dict[@"combineHandlerVOMap"][@"userInfo"] isKindOfClass:NSDictionary.class] && [dict[@"combineHandlerVOMap"][@"userInfo"][@"userBaseInfo"] isKindOfClass:NSDictionary.class]) ? dict[@"combineHandlerVOMap"][@"userInfo"][@"userBaseInfo"] : nil;
-            NSString *curUid = resUserBase[@"userId"] ?: dictUserBase[@"userId"] ?: resUserEnergy[@"userId"] ?: dictUserEnergy[@"userId"] ?: resLoginBase[@"userId"] ?: dictLoginBase[@"userId"] ?: resCombineUserBase[@"userId"] ?: dictCombineUserBase[@"userId"];
+            BOOL isFriendHomeResp = ([resData[@"nextAction"] isEqualToString:@"Friend"] || [dict[@"nextAction"] isEqualToString:@"Friend"] || [opType containsString:@"queryFriendHomePage"]);
+            NSDictionary *resUserBase = !isFriendHomeResp && [resData[@"userBaseInfo"] isKindOfClass:NSDictionary.class] ? resData[@"userBaseInfo"] : nil;
+            NSDictionary *dictUserBase = !isFriendHomeResp && [dict[@"userBaseInfo"] isKindOfClass:NSDictionary.class] ? dict[@"userBaseInfo"] : nil;
+            NSDictionary *resUserEnergy = !isFriendHomeResp && [resData[@"userEnergy"] isKindOfClass:NSDictionary.class] ? resData[@"userEnergy"] : nil;
+            NSDictionary *dictUserEnergy = !isFriendHomeResp && [dict[@"userEnergy"] isKindOfClass:NSDictionary.class] ? dict[@"userEnergy"] : nil;
+            NSDictionary *resCombineUserBase = (!isFriendHomeResp && [resData[@"combineHandlerVOMap"] isKindOfClass:NSDictionary.class] && [resData[@"combineHandlerVOMap"][@"userInfo"] isKindOfClass:NSDictionary.class] && [resData[@"combineHandlerVOMap"][@"userInfo"][@"userBaseInfo"] isKindOfClass:NSDictionary.class]) ? resData[@"combineHandlerVOMap"][@"userInfo"][@"userBaseInfo"] : nil;
+            NSDictionary *dictCombineUserBase = (!isFriendHomeResp && [dict[@"combineHandlerVOMap"] isKindOfClass:NSDictionary.class] && [dict[@"combineHandlerVOMap"][@"userInfo"] isKindOfClass:NSDictionary.class] && [dict[@"combineHandlerVOMap"][@"userInfo"][@"userBaseInfo"] isKindOfClass:NSDictionary.class]) ? dict[@"combineHandlerVOMap"][@"userInfo"][@"userBaseInfo"] : nil;
+            NSString *curUid = resLoginBase[@"userId"] ?: dictLoginBase[@"userId"] ?: resUserBase[@"userId"] ?: dictUserBase[@"userId"] ?: resUserEnergy[@"userId"] ?: dictUserEnergy[@"userId"] ?: resCombineUserBase[@"userId"] ?: dictCombineUserBase[@"userId"];
+            if ((![curUid isKindOfClass:NSString.class] || !curUid.length) && [resData[@"myself"] isKindOfClass:NSDictionary.class]) {
+                curUid = [AntForestManager extractUserIdFromDictionary:resData[@"myself"]] ?: resData[@"myself"][@"userId"];
+            }
             if ([curUid isKindOfClass:NSString.class] && curUid.length) {
-                if (!self.myUserId.length) {
+                if (![curUid isEqualToString:self.activeProfileUserId]) {
+                    [self switchToUserId:curUid preservingBridge:self.jsBridge];
+                } else if (!self.myUserId.length) {
                     self.myUserId = curUid;
                     [self recordStage:@"本人账户已识别"];
                 }
-                [[NSUserDefaults standardUserDefaults] setObject:curUid forKey:@"lastKnownUserId"];
             }
             
             // 巡护动物能量球成功回包校验 (支持新版 collectMonopolyCreatureEnergy 与经典 collectAnimalRobEnergy)
@@ -15963,12 +15757,10 @@ static BOOL oceanPlanLoggedThisRound = NO;
                 if (collected > 0) {
                     [self markAnimalEnergyCollectedTodayForCode:respCode name:@"" reason:@"收取成功回包"];
                     [self checkAndResetTodayEnergyIfNeeded];
-                    NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
                     self.totalCollectedEnergy += collected;
                     self.todayCollectedEnergy += collected;
-                    [defaults setInteger:self.totalCollectedEnergy forKey:@"totalCollectedEnergy"];
-                    [defaults setInteger:self.todayCollectedEnergy forKey:@"todayCollectedEnergy"];
-                    [defaults synchronize];
+                    [self setUserInteger:self.totalCollectedEnergy forKey:@"totalCollectedEnergy"];
+                    [self setUserInteger:self.todayCollectedEnergy forKey:@"todayCollectedEnergy"];
                     [self recordStage:[NSString stringWithFormat:@"收取 · 保护地巡护动物能量球已成功收取：%ldg（今日累计 %ldg）", (long)collected, (long)self.todayCollectedEnergy]];
                 } else if ([resResultCode isEqualToString:@"ENERGY_CAN_NOT_COLLECT"] || 
                            [resResultCode isEqualToString:@"ENERGY_HAS_COLLECTED"] || 
@@ -15982,7 +15774,7 @@ static BOOL oceanPlanLoggedThisRound = NO;
             
             // 自动检测森林伙伴/巡护动物 (userCreatureVO，来自 queryUsingCreatureInfo 或 queryHomePage)
             NSDictionary *creatureVO = resData[@"userCreatureVO"] ?: dict[@"userCreatureVO"];
-            if ([creatureVO isKindOfClass:NSDictionary.class]) {
+            if (self.enableGlobalAutomation && [creatureVO isKindOfClass:NSDictionary.class]) {
                 NSString *cCode = creatureVO[@"creatureCode"] ?: @"hongshandongwuyuan#dani";
                 NSString *cName = creatureVO[@"displayInfo"][@"creatureNameText"] ?: @"大鲵";
                 NSDictionary *robVO = [creatureVO[@"robEnergyVO"] isKindOfClass:NSDictionary.class] ? creatureVO[@"robEnergyVO"] : nil;
@@ -16003,9 +15795,68 @@ static BOOL oceanPlanLoggedThisRound = NO;
                     [self receiveAnimalEnergyWithPropId:cCode propType:cCode animalId:cCode energy:cEnergy name:cName isCollected:NO];
                 }
             }
+            // 总开关关闭时仍保留只读的好友通讯录与好友总榜缓存更新，确保手动选好友与切号后列表立即可用
+            if (!self.enableGlobalAutomation) {
+                if ([dict objectForKey:@"contactsDicArray"]) {
+                    NSArray *cArr = [dict objectForKey:@"contactsDicArray"];
+                    for (NSDictionary *cdict in cArr) {
+                        NSString *cid = [AntForestManager extractUserIdFromDictionary:cdict];
+                        if (cid.length) [self mergeContactInfo:cdict forUserId:cid];
+                    }
+                    NSDictionary *fnSnap = nil;
+                    @synchronized(self) { fnSnap = [self.friendsName copy]; }
+                    NSData *data = [NSKeyedArchiver archivedDataWithRootObject:fnSnap requiringSecureCoding:NO error:nil];
+                    if (data) [self setUserObject:data forKey:@"friendsName"];
+                    dispatch_async(dispatch_get_main_queue(), ^{
+                        [[NSNotificationCenter defaultCenter] postNotificationName:@"WaterFriendListUpdated" object:nil];
+                    });
+                }
+                NSArray *roRankArr = isTotalRankResponse ? (([resData[@"totalDatas"] isKindOfClass:NSArray.class] && [resData[@"totalDatas"] count] > 0) ? resData[@"totalDatas"] : (([dict[@"totalDatas"] isKindOfClass:NSArray.class] && [dict[@"totalDatas"] count] > 0) ? dict[@"totalDatas"] : ([resData[@"friendRanking"] isKindOfClass:NSArray.class] ? resData[@"friendRanking"] : ([dict[@"friendRanking"] isKindOfClass:NSArray.class] ? dict[@"friendRanking"] : nil)))) : nil;
+                if (roRankArr.count > 0) {
+                    NSMutableDictionary *fr = self.friendsRank;
+                    NSMutableDictionary *fn = self.friendsName;
+                    for (NSDictionary *item in roRankArr) {
+                        if (![item isKindOfClass:NSDictionary.class]) continue;
+                        NSString *uid = [AntForestManager extractUserIdFromDictionary:item];
+                        if (!uid.length) continue;
+                        if (item[@"rank"]) fr[uid] = item[@"rank"];
+                        [self mergeContactInfo:item forUserId:uid];
+                    }
+                    NSDictionary *frSnap = [fr copy];
+                    NSDictionary *fnSnap = nil;
+                    @synchronized(self) { fnSnap = [fn copy]; }
+                    NSString *rankKey = [self userDefaultsKey:@"cachedFriendsRank"];
+                    NSString *nameKey = [self userDefaultsKey:@"friendsName"];
+                    dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_LOW, 0), ^{
+                        NSData *rankData = [NSKeyedArchiver archivedDataWithRootObject:frSnap requiringSecureCoding:NO error:nil];
+                        if (rankData && rankKey.length) [[NSUserDefaults standardUserDefaults] setObject:rankData forKey:rankKey];
+                        NSData *nameData = [NSKeyedArchiver archivedDataWithRootObject:fnSnap requiringSecureCoding:NO error:nil];
+                        if (nameData && nameKey.length) [[NSUserDefaults standardUserDefaults] setObject:nameData forKey:nameKey];
+                    });
+                    if (waterFriendRefreshPending) {
+                        [self ensureFriendProfilesLoaded];
+                        BOOL hasMore = [resData[@"hasMore"] boolValue] || [resData[@"hasNext"] boolValue];
+                        NSInteger nextIndex = [resData[@"nextStartIndex"] integerValue] ?: [resData[@"startIndex"] integerValue] + roRankArr.count;
+                        if ((hasMore || roRankArr.count >= 200) && nextIndex > 0 && nextIndex < 1000 && nextIndex > self.lastRankFetchedIndex) {
+                            self.lastRankFetchedIndex = nextIndex;
+                            NSUInteger epoch = self.accountEpoch;
+                            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1000 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
+                                if (self.accountEpoch == epoch && waterFriendRefreshPending) {
+                                    [self queryRankPage:nextIndex];
+                                }
+                            });
+                        } else {
+                            waterFriendRefreshPending = NO;
+                            dispatch_async(dispatch_get_main_queue(), ^{
+                                [[NSNotificationCenter defaultCenter] postNotificationName:@"WaterFriendListUpdated" object:nil];
+                            });
+                        }
+                    }
+                }
+            }
         }
         [self recordCollectedEnergyFromResponse:args];
-        if (!self.enableAutoCollect) return;
+        if (!self.enableGlobalAutomation || !self.enableAutoCollect) return;
         if (args != nil && [args isKindOfClass:[NSDictionary class]]) {
             NSDictionary *dict = args;
             NSDictionary *resData = [dict[@"resData"] isKindOfClass:NSDictionary.class] ? dict[@"resData"] : nil;
@@ -16120,10 +15971,11 @@ static BOOL oceanPlanLoggedThisRound = NO;
                 // 1. 提取登录账户 UID (loginUserBaseInfo 恒等于当前登录用户)
                 NSString *loginUid = dict[@"loginUserBaseInfo"][@"userId"] ?: resData[@"loginUserBaseInfo"][@"userId"];
                 if (loginUid.length) {
-                    if (!self.myUserId.length || ![self.myUserId isEqualToString:loginUid]) {
+                    if (![loginUid isEqualToString:self.activeProfileUserId]) {
+                        [self switchToUserId:loginUid preservingBridge:self.jsBridge];
+                    } else if (!self.myUserId.length || ![self.myUserId isEqualToString:loginUid]) {
                         self.myUserId = loginUid;
                         [self recordStage:@"本人账户已识别"];
-                        [[NSUserDefaults standardUserDefaults] setObject:loginUid forKey:@"lastKnownUserId"];
                     }
                 }
                 
@@ -16210,12 +16062,9 @@ static BOOL oceanPlanLoggedThisRound = NO;
                                         sShieldedFriendsExpireMs[userId] = @(endMs);
                                     }
                                 }
-                                static dispatch_once_t onceToken;
-                                dispatch_once(&onceToken, ^{
-                                    if (!shieldReportedFriendsInRound) {
-                                        shieldReportedFriendsInRound = [NSMutableSet set];
-                                    }
-                                });
+                                if (!shieldReportedFriendsInRound) {
+                                    shieldReportedFriendsInRound = [NSMutableSet set];
+                                }
                                 if (userId.length && ![shieldReportedFriendsInRound containsObject:userId]) {
                                     [shieldReportedFriendsInRound addObject:userId];
                                     NSString *friendName = nil;
@@ -16325,7 +16174,7 @@ static BOOL oceanPlanLoggedThisRound = NO;
                     }
                 }
                 [self recordStage:[NSString stringWithFormat:@"诊断 · %@气泡回包：总 %lu 个，可收 %lu 个，等待 %lu 个", mine ? @"本人" : @"好友", (unsigned long)dictBubbles.count, (unsigned long)available, (unsigned long)waiting]];
-                if (mine && !self.enableSelfCollect) {
+                if (mine && !self.enableSelfCollect && !self.enableCollectWateringBubbles) {
                     [self recordStage:@"已跳过本人能量"];
                     [self releaseSelfPriorityForCycle:collectionCycle reason:@"本人收取已关闭"];
                     return;
@@ -16344,6 +16193,41 @@ static BOOL oceanPlanLoggedThisRound = NO;
                     NSString *bid = [rawBid isKindOfClass:NSString.class] ? (NSString *)rawBid : ([rawBid respondsToSelector:@selector(stringValue)] ? [rawBid stringValue] : nil);
                     id overTime = [bubble objectForKey:@"overTime"];
                     id remainEnergy = [bubble objectForKey:@"remainEnergy"];
+                    BOOL isWateringBubble = afIsFriendWateringBubble(bubble);
+                    
+                    // 好友浇水能量球与常规成熟能量彻底分离：仅在独立开关开启时收取，未开启时绝不自动收取或蹲点入库
+                    if (isWateringBubble) {
+                        if (!self.enableCollectWateringBubbles) {
+                            if ([[bubble objectForKey:@"collectStatus"] isEqualToString:@"AVAILABLE"] && bid.length) {
+                                BOOL shouldLogSkip = NO;
+                                @synchronized (self) {
+                                    if (!sSkippedWateringBids) sSkippedWateringBids = [NSMutableSet set];
+                                    if (![sSkippedWateringBids containsObject:bid]) {
+                                        if (sSkippedWateringBids.count > 500) [sSkippedWateringBids removeAllObjects];
+                                        [sSkippedWateringBids addObject:bid];
+                                        shouldLogSkip = YES;
+                                    }
+                                }
+                                if (shouldLogSkip) {
+                                    [self recordStage:[NSString stringWithFormat:@"已跳过好友浇水能量球（%@g，未开启单独收取）", remainEnergy ?: @"?"]];
+                                }
+                            }
+                            continue;
+                        }
+                        if ([[bubble objectForKey:@"collectStatus"] isEqualToString:@"AVAILABLE"] && bUserId.length && bid.length) {
+                            [bidArr addObject:bid];
+                            [self recordStage:[NSString stringWithFormat:@"收取好友浇水能量球（%@g）", remainEnergy ?: @"?"]];
+                            dispatch_async(globalSerialQueueCollect, ^{
+                                [[AntForestManager sharedInstance] collectBubbles:bUserId bubblesId:bid isWateringGift:YES];
+                            });
+                        }
+                        continue;
+                    }
+                    
+                    // 本人常规成熟能量仅在“收取自己能量”开启时收取
+                    if (mine && !self.enableSelfCollect) {
+                        continue;
+                    }
                     
                     //可收取直接收取
                     if([[bubble objectForKey:@"collectStatus"] isEqualToString:@"AVAILABLE"] && bUserId.length && bid.length){
@@ -16352,7 +16236,7 @@ static BOOL oceanPlanLoggedThisRound = NO;
                         NSString *targetDesc = [bUserId isEqualToString:self.myUserId] ? @"自己" : [NSString stringWithFormat:@"好友“%@”", friendName];
                         [self recordStage:[NSString stringWithFormat:@"收取%@的能量球（%@g）", targetDesc, remainEnergy]];
                         dispatch_async(globalSerialQueueCollect, ^{
-                            [[AntForestManager sharedInstance] collectBubbles:bUserId bubblesId:bid];
+                            [[AntForestManager sharedInstance] collectBubbles:bUserId bubblesId:bid isWateringGift:NO];
                         });
                         
                     }
@@ -16385,24 +16269,23 @@ static BOOL oceanPlanLoggedThisRound = NO;
                     @synchronized (self) {
                         fbSnapshot = [self.friendsBubbles copy];
                     }
-                    if (fbSnapshot) {
+                    NSString *fbKey = [self userDefaultsKey:@"friendsBubbles"];
+                    if (fbSnapshot && fbKey.length) {
                         dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_LOW, 0), ^{
                             NSData *data = [NSKeyedArchiver archivedDataWithRootObject:fbSnapshot requiringSecureCoding:NO error:nil];
                             if (data) {
-                                [[NSUserDefaults standardUserDefaults] setObject:data forKey:@"friendsBubbles"];
+                                [[NSUserDefaults standardUserDefaults] setObject:data forKey:fbKey];
                             }
                         });
                     }
                 }
                 
-                // 匹配 wateringBubbles（包含好友浇水赠能、保护地巡护动物每日巡护能量球）
+                // 匹配 wateringBubbles（好友浇水赠能与复活金球/保护地巡护动物能量分离处理）
                 NSArray *wateringBubbles = dict[@"wateringBubbles"] ?: resData[@"wateringBubbles"];
                 if ([wateringBubbles isKindOfClass:NSArray.class]) {
-                    static NSMutableSet *collectedWateringBids = nil;
-                    static dispatch_once_t wbOnce;
-                    dispatch_once(&wbOnce, ^{
-                        collectedWateringBids = [NSMutableSet set];
-                    });
+                    if (!sCollectedWateringBids) {
+                        sCollectedWateringBids = [NSMutableSet set];
+                    }
                     
                     for (NSDictionary *wb in wateringBubbles) {
                         if (![wb isKindOfClass:NSDictionary.class]) continue;
@@ -16410,23 +16293,31 @@ static BOOL oceanPlanLoggedThisRound = NO;
                         if ([bidNum respondsToSelector:@selector(longLongValue)] && [bidNum longLongValue] > 0) {
                             NSString *bid = [bidNum isKindOfClass:NSString.class] ? (NSString *)bidNum : ([bidNum respondsToSelector:@selector(stringValue)] ? [bidNum stringValue] : [NSString stringWithFormat:@"%@", bidNum]);
                             NSString *bizType = [NSString stringWithFormat:@"%@", wb[@"bizType"] ?: @""];
+                            NSString *lowerBiz = [bizType lowercaseString];
+                            NSString *lowerBid = [bid lowercaseString];
                             NSString *fullEnergy = [NSString stringWithFormat:@"%@", wb[@"fullEnergy"] ?: wb[@"energy"] ?: @""];
                             
                             // 严防误收与刷屏：
                             // 1) 本人首页复活金球 (fuhuo) 需走专属接口 alipay.antforest.forest.h5.collectRebornEnergy（对齐 Sesame-GR）
                             // 2) 本人首页好友复活回赠金球 (baohuhuizeng) 需带 bizType="baohuhuizeng" 收取
                             // 3) 好友首页若 fuhuo 气泡 extInfo.restTimes == 0，立即同步服务端今日复活上限
+                            // 4) 好友浇水赠能球（wateringBubbles 中非复活/非巡护/非鱼被赞气泡）仅在 enableCollectWateringBubbles 开启时收取，与自动窃取好友能量完全分离
                             if (!mine && [bizType isEqualToString:@"fuhuo"]) {
                                 NSDictionary *wbExt = [wb[@"extInfo"] isKindOfClass:NSDictionary.class] ? wb[@"extInfo"] : nil;
                                 if (wbExt && wbExt[@"restTimes"] != nil && [wbExt[@"restTimes"] integerValue] == 0) {
-                                    [NSUserDefaults.standardUserDefaults setBool:YES forKey:@"autoReviveLimitReachedToday"];
-                                    [NSUserDefaults.standardUserDefaults setInteger:6 forKey:@"autoReviveCount"];
-                                    [NSUserDefaults.standardUserDefaults synchronize];
+                                    [self setUserBool:YES forKey:@"autoReviveLimitReachedToday"];
+                                    [self setUserInteger:6 forKey:@"autoReviveCount"];
                                 }
+                                continue;
                             }
+                            if ([bizType isEqualToString:@"yubeizan"]) {
+                                continue;
+                            }
+                            BOOL isAnimalWatering = ([lowerBiz containsString:@"animal"] || [lowerBiz containsString:@"creature"] || [lowerBid containsString:@"dani"] || [lowerBid containsString:@"hongshan"]);
                             if (mine && [bizType isEqualToString:@"fuhuo"]) {
-                                if ([collectedWateringBids containsObject:bid]) continue;
-                                [collectedWateringBids addObject:bid];
+                                if (!self.enableSelfCollect) continue;
+                                if ([sCollectedWateringBids containsObject:bid]) continue;
+                                [sCollectedWateringBids addObject:bid];
                                 [self recordStage:[NSString stringWithFormat:@"发现本人复活金球（%@g），正在自动收取...", fullEnergy]];
                                 PSDJsBridge *b = self.jsBridge;
                                 if (b) {
@@ -16435,8 +16326,9 @@ static BOOL oceanPlanLoggedThisRound = NO;
                                     [self safeFlushBridge:b message:argReborn url:@"https://render.alipay.com/p/yuyan/180020010001247580/home.html"];
                                 }
                             } else if (mine && [bizType isEqualToString:@"baohuhuizeng"]) {
-                                if ([collectedWateringBids containsObject:bid]) continue;
-                                [collectedWateringBids addObject:bid];
+                                if (!self.enableSelfCollect) continue;
+                                if ([sCollectedWateringBids containsObject:bid]) continue;
+                                [sCollectedWateringBids addObject:bid];
                                 NSString *targetUid = self.myUserId.length ? self.myUserId : userId;
                                 [self recordStage:[NSString stringWithFormat:@"发现好友复活回赠金球（%@g），正在自动收取...", fullEnergy]];
                                 PSDJsBridge *b = self.jsBridge;
@@ -16445,19 +16337,45 @@ static BOOL oceanPlanLoggedThisRound = NO;
                                     NSString *argHuizeng = [NSString stringWithFormat:@"[{\"handlerName\":\"rpc\",\"data\":{\"operationType\":\"alipay.antmember.forest.h5.collectEnergy\",\"showError\":false,\"showLoading\":false,\"requestData\":[{\"bizType\":\"baohuhuizeng\",\"bubbleIds\":[%@],\"source\":\"chInfo_ch_appcenter__chsub_9patch\",\"userId\":\"%@\",\"version\":\"20241025\"}],\"getResponse\":true},\"callbackId\":\"rpc_huizeng_%@.%@\"}]", bid, targetUid, tsH, [AntForestManager getNumberRandom:12]];
                                     [self safeFlushBridge:b message:argHuizeng url:@"https://render.alipay.com/p/yuyan/180020010001247580/home.html"];
                                 }
-                            } else if (mine || [bizType containsString:@"animal"] || [wb[@"canHelpCollect"] isEqualToNumber:@1]) {
-                                if ([collectedWateringBids containsObject:bid]) {
+                            } else if (isAnimalWatering) {
+                                if (mine && !self.enableSelfCollect) continue;
+                                if ([sCollectedWateringBids containsObject:bid]) continue;
+                                if (sCollectedWateringBids.count > 500) [sCollectedWateringBids removeAllObjects];
+                                [sCollectedWateringBids addObject:bid];
+                                NSString *targetUid = self.myUserId.length ? self.myUserId : userId;
+                                [self recordStage:[NSString stringWithFormat:@"发现保护地巡护能量（%@g，ID：%@）并自动收取", fullEnergy, bid]];
+                                dispatch_async(globalSerialQueueCollect, ^{
+                                    [[AntForestManager sharedInstance] collectBubbles:targetUid bubblesId:bid isWateringGift:NO];
+                                });
+                            } else if (mine || [wb[@"canHelpCollect"] isEqualToNumber:@1]) {
+                                // 好友浇水赠送的能量球：严格受独立开关 enableCollectWateringBubbles 控制，默认关闭不自动收取
+                                if (!self.enableCollectWateringBubbles) {
+                                    BOOL shouldLogSkip = NO;
+                                    @synchronized (self) {
+                                        if (!sSkippedWateringBids) sSkippedWateringBids = [NSMutableSet set];
+                                        if (![sSkippedWateringBids containsObject:bid]) {
+                                            if (sSkippedWateringBids.count > 500) [sSkippedWateringBids removeAllObjects];
+                                            [sSkippedWateringBids addObject:bid];
+                                            shouldLogSkip = YES;
+                                        }
+                                    }
+                                    if (shouldLogSkip) {
+                                        [self recordStage:[NSString stringWithFormat:@"已跳过好友浇水能量球（%@g，未开启单独收取）", fullEnergy.length ? fullEnergy : @"?"]];
+                                    }
                                     continue;
                                 }
-                                if (collectedWateringBids.count > 500) {
-                                    [collectedWateringBids removeAllObjects];
+                                if ([sCollectedWateringBids containsObject:bid]) {
+                                    continue;
                                 }
-                                [collectedWateringBids addObject:bid];
+                                if (sCollectedWateringBids.count > 500) {
+                                    [sCollectedWateringBids removeAllObjects];
+                                }
+                                [sCollectedWateringBids addObject:bid];
                                 
-                                NSString *targetUid = (mine || [bizType containsString:@"animal"]) ? (self.myUserId.length ? self.myUserId : userId) : (userId ?: self.myUserId);
-                                [self recordStage:[NSString stringWithFormat:@"发现赠能/巡护能量（%@g，ID：%@）并自动收取", fullEnergy, bid]];
+                                NSString *targetUid = mine ? (self.myUserId.length ? self.myUserId : userId) : (userId ?: self.myUserId);
+                                [self recordStage:[NSString stringWithFormat:@"收取好友浇水能量球（%@g，ID：%@）", fullEnergy, bid]];
                                 dispatch_async(globalSerialQueueCollect, ^{
-                                    [[AntForestManager sharedInstance] collectBubbles:targetUid bubblesId:bid];
+                                    [[AntForestManager sharedInstance] collectBubbles:targetUid bubblesId:bid isWateringGift:YES];
                                 });
                             }
                         }
@@ -16495,8 +16413,7 @@ static BOOL oceanPlanLoggedThisRound = NO;
                 @synchronized(self) { fnSnap = [self.friendsName copy]; }
                 NSData *data = [NSKeyedArchiver archivedDataWithRootObject:fnSnap requiringSecureCoding:NO error:nil];
                 if (data) {
-                    [[NSUserDefaults standardUserDefaults] setObject:data forKey:@"friendsName"];
-                    [[NSUserDefaults standardUserDefaults] synchronize];
+                    [self setUserObject:data forKey:@"friendsName"];
                 }
                 dispatch_async(dispatch_get_main_queue(), ^{
                     [[NSNotificationCenter defaultCenter] postNotificationName:@"WaterFriendListUpdated" object:nil];
@@ -16509,22 +16426,11 @@ static BOOL oceanPlanLoggedThisRound = NO;
                 NSString *userIdMy = [AntForestManager extractUserIdFromDictionary:myDict] ?: [myDict objectForKey:@"userId"];
                 BOOL hadUserIdBefore = (self.myUserId.length > 0);
                 if (userIdMy.length) {
-                    if (!hadUserIdBefore) {
+                    if (![userIdMy isEqualToString:self.activeProfileUserId]) {
+                        [self switchToUserId:userIdMy preservingBridge:self.jsBridge];
+                    } else if (!hadUserIdBefore) {
                         [[AntForestManager sharedInstance] setMyUserId:userIdMy];
                         [self recordStage:@"收取 · 本人账户已识别"];
-                        // 首次识别本人账户时，若开启本人收集且本轮扫描执行中，初次补查一次
-                        if (self.isScanRunning) {
-                            if (self.enableSelfCollect) {
-                                dispatch_async(globalSerialQueueQuery, ^{
-                                    [[AntForestManager sharedInstance] queryMyBubbles];
-                                });
-                            }
-                            if (self.enableAutoRewardTasks) {
-                                dispatch_async(globalSerialQueueQuery, ^{
-                                    [[AntForestManager sharedInstance] queryVitalityTaskList];
-                                });
-                            }
-                        }
                     } else {
                         [[AntForestManager sharedInstance] setMyUserId:userIdMy];
                     }
@@ -16622,15 +16528,17 @@ static BOOL oceanPlanLoggedThisRound = NO;
                 NSDictionary *frSnapshot = [fr copy];
                 NSDictionary *fnSnapshot = nil;
                 @synchronized(self) { fnSnapshot = nameUpdated ? [fn copy] : nil; }
+                NSString *rankKey = [self userDefaultsKey:@"cachedFriendsRank"];
+                NSString *nameKey = [self userDefaultsKey:@"friendsName"];
                 dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_LOW, 0), ^{
                     NSData *rankData = [NSKeyedArchiver archivedDataWithRootObject:frSnapshot requiringSecureCoding:NO error:nil];
-                    if (rankData) {
-                        [[NSUserDefaults standardUserDefaults] setObject:rankData forKey:@"cachedFriendsRank"];
+                    if (rankData && rankKey.length) {
+                        [[NSUserDefaults standardUserDefaults] setObject:rankData forKey:rankKey];
                     }
-                    if (fnSnapshot) {
+                    if (fnSnapshot && nameKey.length) {
                         NSData *data = [NSKeyedArchiver archivedDataWithRootObject:fnSnapshot requiringSecureCoding:NO error:nil];
                         if (data) {
-                            [[NSUserDefaults standardUserDefaults] setObject:data forKey:@"friendsName"];
+                            [[NSUserDefaults standardUserDefaults] setObject:data forKey:nameKey];
                         }
                     }
                 });
@@ -16664,6 +16572,1602 @@ static BOOL oceanPlanLoggedThisRound = NO;
     }
 }
 
+#pragma mark - Per-User NSUserDefaults Namespace & Multi-Account Isolation
 
+static NSString * const kAFLastActiveUserIdKey = @"af_lastActiveUserId";
+static NSString * const kAFLegacyMigratedKey = @"af_legacy_migrated_v1";
+
+static id afUnarchiveDataSafe(NSData *data, Class primaryClass) {
+    if (![data isKindOfClass:NSData.class] || data.length == 0) return nil;
+    id obj = nil;
+    if (@available(iOS 11.0, *)) {
+        NSSet *classes = [NSSet setWithObjects:primaryClass, NSDictionary.class, NSMutableDictionary.class, NSArray.class, NSMutableArray.class, NSString.class, NSNumber.class, NSDate.class, NSNull.class, nil];
+        @try {
+            obj = [NSKeyedUnarchiver unarchivedObjectOfClasses:classes fromData:data error:nil];
+        } @catch (__unused NSException *e) {}
+    }
+    if (!obj) {
+        @try {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+            obj = [NSKeyedUnarchiver unarchiveObjectWithData:data];
+#pragma clang diagnostic pop
+        } @catch (__unused NSException *e) {}
+    }
+    return [obj isKindOfClass:primaryClass] ? obj : nil;
+}
+
+static NSArray<NSString *> *afAllPerUserLegacyKeys(void) {
+    static NSArray<NSString *> *keys = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        keys = @[
+            // 全局主控与调度
+            @"enableGlobalAutomation",
+            @"enableProbeLogging",
+            @"taskIntervalSeconds",
+            // 森林收取与定时器配置
+            @"enableAutoCollect",
+            @"enableSelfCollect",
+            @"enableCollectWateringBubbles",
+            @"enableAutoRain",
+            @"enableAutoEarn",
+            @"enableAutoRevive",
+            @"enableCleanOcean",
+            @"enableAutoOceanTasks",
+            @"enableAutoRewardTasks",
+            @"rewardTaskStartTime",
+            @"enableAutoAIFish",
+            @"enableAutoDodoTasks",
+            @"enableAutoFarmTasks",
+            @"enableAutoManor",
+            @"enableAutoPatrolNew",
+            @"enableAutoEcoLife",
+            @"enableBackgroundLoop",
+            @"enableScheduledCollect",
+            @"scheduledCollectTimes",
+            @"backgroundIntervalMinutes",
+            // 浇水与名单配置
+            @"enableAutoWater",
+            @"enableWaterOnLaunch",
+            @"waterReminderEnabled",
+            @"waterEnergyId",
+            @"waterFriendIds",
+            @"waterScheduledTimes",
+            @"energyRainGrantFriends",
+            @"enableManorHire",
+            @"manorHireFriendIds",
+            @"collectSpeedMode",
+            @"enableAutoGoldenBean",
+            // 步数模拟配置（行为独立于总开关，配置按账号隔离）
+            @"afStepSimulatorEnabled",
+            @"afStepSimulatorMin",
+            @"afStepSimulatorMax",
+            @"afStepSimulatorMode",
+            // 账户统计、日志与好友缓存
+            @"lastKnownUserId",
+            @"totalCollectedEnergy",
+            @"todayCollectedEnergy",
+            @"todayCollectedEnergyDate",
+            @"logRecord",
+            @"friendsName",
+            @"cachedFriendsRank",
+            @"friendsBubbles",
+            // 每日状态、风控冷却与业务 ID 缓存
+            @"waterDailyCounts",
+            @"waterDailyDate",
+            @"autoReviveCount",
+            @"autoReviveDate",
+            @"autoReviveLimitReachedToday",
+            @"autoReviveSuccessFriendsToday",
+            @"reviveRobFlagScanDate",
+            @"reviveRobFlagScanCount",
+            @"oceanCleanedDate",
+            @"oceanCleanedFriendsToday",
+            @"oceanLimitReachedToday",
+            @"todayAnimalEnergyCollectedDate",
+            @"vitality_daily_completed",
+            @"vitality_daily_failed",
+            @"vitality_failed_reset_v331_leyuan3",
+            @"vitality_failed_reset_v332_farm1",
+            @"vitality_task_cache_date",
+            @"ecoLifeDoneDate",
+            @"ecoLifeDishBeforeImageId",
+            @"ecoLifeDishAfterImageId",
+            @"lastMonopolyRegionCode",
+            @"antforest_lastManorFarmId",
+            @"antforest_lastManorFoodStock",
+            @"antforest_lastManorFoodStockLimit",
+            @"lastManorSignDate",
+            @"lastManorAnswerDate",
+            @"forestFriendRiskCooldownUntil",
+            @"manorRiskCooldownUntil",
+            @"serialRoutineLastActiveDay",
+            @"serialRoutineCompletedDay",
+            @"serialRoutineLastCompletedAt",
+            @"serialRoutineLastStartedAt",
+            @"serialRoutineGapFillDay",
+            @"serialRoutineGapFillPending",
+            @"serialRoutineGapFillCount",
+            @"serialRoutineScoutDay",
+            @"serialRoutineScoutCount",
+            @"serialRoutineLastScoutAt"
+        ];
+    });
+    return keys;
+}
+
+- (NSString *)userDefaultsKey:(NSString *)baseKey forUserId:(nullable NSString *)uid {
+    NSString *resolvedUid = ([uid isKindOfClass:NSString.class] && uid.length > 0) ? uid : @"default";
+    return [NSString stringWithFormat:@"af_u_%@_%@", resolvedUid, baseKey ?: @""];
+}
+
+- (NSString *)userDefaultsKey:(NSString *)baseKey {
+    return [self userDefaultsKey:baseKey forUserId:self.activeProfileUserId];
+}
+
+- (nullable id)userObjectForKey:(NSString *)baseKey {
+    if (!baseKey.length) return nil;
+    return [[NSUserDefaults standardUserDefaults] objectForKey:[self userDefaultsKey:baseKey]];
+}
+
+- (BOOL)userBoolForKey:(NSString *)baseKey defaultValue:(BOOL)defaultValue {
+    id val = [self userObjectForKey:baseKey];
+    if (val == nil) return defaultValue;
+    return [val respondsToSelector:@selector(boolValue)] ? [val boolValue] : defaultValue;
+}
+
+- (NSInteger)userIntegerForKey:(NSString *)baseKey defaultValue:(NSInteger)defaultValue {
+    id val = [self userObjectForKey:baseKey];
+    if (val == nil) return defaultValue;
+    return [val respondsToSelector:@selector(integerValue)] ? [val integerValue] : defaultValue;
+}
+
+- (nullable NSString *)userStringForKey:(NSString *)baseKey {
+    id val = [self userObjectForKey:baseKey];
+    return [val isKindOfClass:NSString.class] ? (NSString *)val : nil;
+}
+
+- (nullable NSArray *)userArrayForKey:(NSString *)baseKey {
+    id val = [self userObjectForKey:baseKey];
+    return [val isKindOfClass:NSArray.class] ? (NSArray *)val : nil;
+}
+
+- (nullable NSDictionary *)userDictionaryForKey:(NSString *)baseKey {
+    id val = [self userObjectForKey:baseKey];
+    return [val isKindOfClass:NSDictionary.class] ? (NSDictionary *)val : nil;
+}
+
+- (void)setUserObject:(nullable id)value forKey:(NSString *)baseKey {
+    if (!baseKey.length) return;
+    NSString *fullKey = [self userDefaultsKey:baseKey];
+    NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
+    if (value == nil) {
+        [defaults removeObjectForKey:fullKey];
+    } else {
+        [defaults setObject:value forKey:fullKey];
+    }
+}
+
+- (void)setUserBool:(BOOL)value forKey:(NSString *)baseKey {
+    if (!baseKey.length) return;
+    [[NSUserDefaults standardUserDefaults] setBool:value forKey:[self userDefaultsKey:baseKey]];
+}
+
+- (void)setUserInteger:(NSInteger)value forKey:(NSString *)baseKey {
+    if (!baseKey.length) return;
+    [[NSUserDefaults standardUserDefaults] setInteger:value forKey:[self userDefaultsKey:baseKey]];
+}
+
+- (void)removeUserObjectForKey:(NSString *)baseKey {
+    if (!baseKey.length) return;
+    [[NSUserDefaults standardUserDefaults] removeObjectForKey:[self userDefaultsKey:baseKey]];
+}
+
+- (void)migrateLegacyFlatDataToUserId:(NSString *)uid {
+    if (![uid isKindOfClass:NSString.class] || !uid.length || [uid isEqualToString:@"default"]) return;
+    NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
+    NSArray<NSString *> *allKeys = afAllPerUserLegacyKeys();
+    BOOL alreadyMigrated = [defaults boolForKey:kAFLegacyMigratedKey];
+    if (!alreadyMigrated) {
+        NSUInteger migratedCount = 0;
+        for (NSString *baseKey in allKeys) {
+            if ([baseKey isEqualToString:@"enableGlobalAutomation"] || [baseKey isEqualToString:@"enableProbeLogging"]) {
+                [defaults removeObjectForKey:baseKey];
+                continue;
+            }
+            id legacyVal = [defaults objectForKey:baseKey];
+            NSString *targetKey = [self userDefaultsKey:baseKey forUserId:uid];
+            if (legacyVal != nil && [defaults objectForKey:targetKey] == nil) {
+                [defaults setObject:legacyVal forKey:targetKey];
+                migratedCount++;
+            }
+            if (legacyVal != nil) {
+                [defaults removeObjectForKey:baseKey];
+            }
+        }
+        // 老版本升级强制关闭全局自动化总开关与探针开关（避免升级后首次进入即自动执行）
+        [defaults setBool:NO forKey:[self userDefaultsKey:@"enableGlobalAutomation" forUserId:uid]];
+        [defaults setBool:NO forKey:[self userDefaultsKey:@"enableProbeLogging" forUserId:uid]];
+        [defaults setBool:YES forKey:kAFLegacyMigratedKey];
+
+        // 迁移旧版探针日志文件（若存在）
+        NSString *docPath = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
+        NSString *legacyProbePath = [docPath stringByAppendingPathComponent:@"AntForestPatrolProbe.log"];
+        NSString *targetProbePath = [docPath stringByAppendingPathComponent:[NSString stringWithFormat:@"AntForestProbe_%@.log", uid]];
+        NSFileManager *fm = [NSFileManager defaultManager];
+        if ([fm fileExistsAtPath:legacyProbePath]) {
+            if (![fm fileExistsAtPath:targetProbePath]) {
+                [fm moveItemAtPath:legacyProbePath toPath:targetProbePath error:nil];
+            } else {
+                [fm removeItemAtPath:legacyProbePath error:nil];
+            }
+        }
+        if (migratedCount > 0) {
+            NSLog(@"[AntForestPort] 已强制将旧版 %lu 项配置与数据迁移至首个匹配账号 %@", (unsigned long)migratedCount, uid);
+        }
+    }
+
+    // 若用户在尚未识别账号（default 态）时在面板中调整过开关/设置，合并进首个真实账号并清空 default 临时键
+    for (NSString *baseKey in allKeys) {
+        NSString *defaultKey = [self userDefaultsKey:baseKey forUserId:@"default"];
+        id defVal = [defaults objectForKey:defaultKey];
+        if (defVal != nil) {
+            NSString *targetKey = [self userDefaultsKey:baseKey forUserId:uid];
+            if ([baseKey isEqualToString:@"enableGlobalAutomation"] || [baseKey isEqualToString:@"enableProbeLogging"] || [defaults objectForKey:targetKey] == nil) {
+                [defaults setObject:defVal forKey:targetKey];
+            }
+            [defaults removeObjectForKey:defaultKey];
+        }
+    }
+    // 严格兜底互斥不变量：总开关开启时探针必须关闭
+    NSString *globalKey = [self userDefaultsKey:@"enableGlobalAutomation" forUserId:uid];
+    NSString *probeKey = [self userDefaultsKey:@"enableProbeLogging" forUserId:uid];
+    if ([defaults boolForKey:globalKey] && [defaults boolForKey:probeKey]) {
+        [defaults setBool:NO forKey:probeKey];
+    }
+    [defaults synchronize];
+}
+
+- (void)resetInMemoryRuntimeStateForAccountSwitch {
+    self.accountEpoch++;
+    [self pauseAllAutomations];
+
+    // 切号时也强制终止手动浇水等前账号进行中任务
+    waterRunning = NO;
+    waterAwaitingHome = NO;
+    waterAwaitingLimit = NO;
+    waterAwaitingTransfer = NO;
+    waterRequestToken++;
+    waterRetryCount = 0;
+    waterTransferRetryCount = 0;
+    waterTargetCount = 0;
+    waterSucceededCount = 0;
+    waterQueueIndex = 0;
+    waterQueue = nil;
+    waterCurrentUserId = nil;
+    waterCurrentBizNo = nil;
+    waterRunReason = nil;
+    waterFriendRefreshPending = NO;
+    waterLaunchAttempted = NO;
+    collectAfterLaunchWater = NO;
+
+    @synchronized (self) {
+        [recordedCollectedBubbles removeAllObjects];
+        [pendingCollectBubbles removeAllObjects];
+        [takeLookVisitedFriends removeAllObjects];
+        [deferredFriendRankIds removeAllObjects];
+        deferredRankedFriendIds = nil;
+        [shieldReportedFriendsInRound removeAllObjects];
+        [sShieldedFriendsExpireMs removeAllObjects];
+        [sDoubleCollectCheckedUsers removeAllObjects];
+        [sCollectedWateringBids removeAllObjects];
+        [sSkippedWateringBids removeAllObjects];
+        [todayCollectedAnimalKeys removeAllObjects];
+        [lastAnimalCollectAttemptTimes removeAllObjects];
+        [afThrottleTimes removeAllObjects];
+        [gDailyCompletedTasks removeAllObjects];
+        [gDailyFailedTasks removeAllObjects];
+        [gDailyLoggedClaimKeys removeAllObjects];
+        gDailyTaskDate = nil;
+        gCurrentExecutingTaskKey = nil;
+        gCurrentExecutingTaskTitle = nil;
+        gCurrentExecutingTaskAwardName = nil;
+        gCurrentExecutingTaskIsMultiStage = NO;
+        [gFarmTaskRetryCounts removeAllObjects];
+        [gVitalityTaskRetryCounts removeAllObjects];
+        [gLastTaskRightsTimes removeAllObjects];
+        [gDailyTaskExecCounts removeAllObjects];
+        [sGameCenterExtrasDoneScenes removeAllObjects];
+        [sGameCenterDoneRecommendApps removeAllObjects];
+        [sManorHireTargetUserIds removeAllObjects];
+        [sManorAlreadyHiredUserIds removeAllObjects];
+        [sManorHireCandidateQueue removeAllObjects];
+        [sManorDrawAttemptCounts removeAllObjects];
+    }
+
+    lastCollectStartedAt = nil;
+    lastScheduledMinute = nil;
+    lastWaterScheduledMinute = nil;
+    takeLookRounds = 0;
+    takeLookPass = 0;
+    takeLookTotalRounds = 0;
+    collectionCycle++;
+    selfPriorityCycle = 0;
+    sReviveRobFlagScanActiveAt = 0;
+    reviveRewardRefreshNeeded = NO;
+    sReviveRobFlagBatchesPending = 0;
+    sOceanFillBatchesPending = 0;
+    sManorActionInFlightUntil = 0;
+    lastMyBubblesQueryTime = 0;
+    myOceanCleanCount = 0;
+    [friendOceanCleanCounts removeAllObjects];
+    sOceanRiskCooldownUntil = 0;
+    sLastOceanSweepTime = 0;
+    oceanCleanedInCurrentRound = 0;
+    oceanPlanLoggedThisRound = NO;
+    sSerialRoutineRunning = NO;
+    sSerialRoutineStartedAt = 0;
+    sLastSerialRoutineCompletedAt = 0;
+    sLastRoutineActiveDay = nil;
+    sLastRoutineCompletedDay = nil;
+    sSerialRoutineRunToken++;
+    sSerialRoutineSilentScout = NO;
+    sSerialRoutineHadWork = NO;
+    sSerialRoutineHitRefreshCap = NO;
+    sManorSkippedInRound1 = NO;
+    sSerialGapFillDay = nil;
+    sSerialGapFillPending = NO;
+    sSerialGapFillCountToday = 0;
+    sSerialGapFillMinWaitSec = 1500.0;
+    sSerialScoutDay = nil;
+    sSerialScoutCountToday = 0;
+    sLastSerialScoutAt = 0;
+    sForestFriendRiskCooldownUntil = 0;
+    sForestRiskStrikeCount = 0;
+    sForestRiskFirstStrikeAt = 0;
+    sForestTransientStrikeCount = 0;
+    sForestTransientFirstStrikeAt = 0;
+    sManorRiskCooldownUntil = 0;
+    sManorTransientStrikeCount = 0;
+    sManorTransientFirstStrikeAt = 0;
+    sLastManorRoutineAt = 0;
+    sLastManorEnterSentAt = 0;
+    sLastManorTaskQueryAt = 0;
+    sManorChickenEatUntil = 0;
+    sManorLastValidChickenCount = 0;
+    sFarmAutoRefreshRounds = 0;
+    sFarmSupportAgriPendingAt = 0;
+    sFarmOrchardDrawPendingAt = 0;
+    sLastKnownDodoBookId = nil;
+    [sDodoScratchedDoneIds removeAllObjects];
+    [sDodoScratchAttemptAt removeAllObjects];
+    [sDodoPendingScratchMap removeAllObjects];
+    [sDodoPendingScratchQueue removeAllObjects];
+    sDodoScratchStateDay = nil;
+    sGbRunning = NO;
+    sGbTaskQueueRunning = NO;
+    sGbLastRunAt = 0;
+    sGbMinerTrialActive = NO;
+    sGbPendingEggLeft = 0;
+    [sGbTaskQueue removeAllObjects];
+    [sGbDoneFlags removeAllObjects];
+    [sGbMinerUsedIds removeAllObjects];
+    sNormalDrawActivityId = nil;
+    sActivityDrawActivityId = nil;
+    sOceanQuizCompletedDate = nil;
+    sOceanQuizGetPending = NO;
+    sOceanQuizGetPendingAt = 0;
+    sOceanQuizSubmitPending = NO;
+    sOceanQuizSubmitPendingAt = 0;
+    sLastOceanSeaAreaDetailTime = 0;
+    sLastQueriedSceneCode = nil;
+    sDodoCollectDoneDate = nil;
+    sEnergyRainDoneDate = nil;
+    sEnergyRainGrantCheckedDate = nil;
+    sEnergyRainCanGrantToday = NO;
+    sPendingEnergyRainSum = 0;
+    sPendingEnergyRainGrantName = nil;
+    sWhackMoleDoneDate = nil;
+    sEcoLifeDoneDate = nil;
+    sEcoLifeNoPhotoLoggedDate = nil;
+    sEcoLifeAlreadyDoneLoggedDate = nil;
+    sEcoLifeDayPoint = nil;
+    sEcoLifeInProgressAt = 0;
+    sGameCenterExtrasDoneDate = nil;
+    sPvpRewardCheckPendingAt = 0;
+    sLastPvpRewardClaimAt = 0;
+    sHasPerformedWorkInCurrentVitalityRound = NO;
+    sVitalityAutoRefreshRounds = 0;
+    sVitalityRefreshPending = NO;
+    sLastManorSubFarmReceivedAt = 0;
+    sManorQuizDoneDate = nil;
+    sManorKitchenDoneDate = nil;
+    sLastManorHireScanTime = 0;
+    sManorHirePendingAt = 0;
+    sManorHirePendingFriendName = nil;
+    sManorDrawStartedAt = 0;
+    sManorDrawDailyPass = 0;
+    sManorDrawIpPass = 0;
+    sLastManorDrawMachineRunAt = 0;
+    sLastManorDrawListSentAt = 0;
+    sManorDrawListPendingScene = nil;
+    sManorDrawActPendingScene = nil;
+    sLastManorDrawDailyPlayAt = 0;
+    sLastManorDrawIpPlayAt = 0;
+    sLastManorDrawIpTriggerAt = 0;
+    sManorDrawAttemptDate = nil;
+
+    if (patrolProbeLogs) {
+        @synchronized (patrolProbeLogs) {
+            [patrolProbeLogs removeAllObjects];
+        }
+    }
+    if (sSilentTaskWebView) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [sSilentTaskWebView stopLoading];
+            sSilentTaskWebView = nil;
+        });
+    }
+
+    self.lastManorFarmId = @"";
+    self.lastManorAnimalId = @"";
+    self.isManorChickenEating = NO;
+    self.lastManorFoodStock = 0;
+    self.lastManorFoodStockLimit = 0;
+    self.lastManorManureCollectDate = @"";
+    self.manorTaskPanelOpened = NO;
+    self.monopolyDrawerOpened = NO;
+    self.lastCleanedOceanUserId = nil;
+    self.lastSilentRankCallbackId = nil;
+    self.lastRpcOperationType = @"";
+    self.lastPkInteractionTime = 0;
+    self.isScanRunning = NO;
+    self.lastScanStartTime = 0;
+    self.lastRankFetchedIndex = 0;
+    self.failedTimes = 0;
+}
+
+- (void)loadProfileForUserId:(nullable NSString *)userId {
+    NSString *resolvedUid = ([userId isKindOfClass:NSString.class] && userId.length > 0) ? userId : @"default";
+    self.activeProfileUserId = resolvedUid;
+    if (![resolvedUid isEqualToString:@"default"]) {
+        self.myUserId = resolvedUid;
+        [[NSUserDefaults standardUserDefaults] setObject:resolvedUid forKey:kAFLastActiveUserIdKey];
+        [self setUserObject:resolvedUid forKey:@"lastKnownUserId"];
+    } else {
+        self.myUserId = @"";
+    }
+
+    // 加载该用户的缓存集合与日志
+    NSData *bubbles = [self userObjectForKey:@"friendsBubbles"];
+    NSData *names = [self userObjectForKey:@"friendsName"];
+    NSData *logs = [self userObjectForKey:@"logRecord"];
+    NSData *ranks = [self userObjectForKey:@"cachedFriendsRank"];
+    @synchronized (self) {
+        self.friendsBubbles = [afUnarchiveDataSafe(bubbles, NSDictionary.class) mutableCopy] ?: [NSMutableDictionary dictionary];
+        self.friendsName = [afUnarchiveDataSafe(names, NSDictionary.class) mutableCopy] ?: [NSMutableDictionary dictionary];
+        self.friendsRank = [afUnarchiveDataSafe(ranks, NSDictionary.class) mutableCopy] ?: [NSMutableDictionary dictionary];
+        self.logRecord = [afUnarchiveDataSafe(logs, NSArray.class) mutableCopy] ?: [NSMutableArray array];
+    }
+
+    // 能量统计（带跨日重置与异常值保护）
+    self.totalCollectedEnergy = [self userIntegerForKey:@"totalCollectedEnergy" defaultValue:0];
+    if (self.totalCollectedEnergy > 1000000 || self.totalCollectedEnergy < 0) {
+        self.totalCollectedEnergy = 0;
+        [self setUserInteger:0 forKey:@"totalCollectedEnergy"];
+    }
+    NSString *today = getCurrentDateString();
+    if ([[self userStringForKey:@"todayCollectedEnergyDate"] isEqualToString:today]) {
+        self.todayCollectedEnergy = [self userIntegerForKey:@"todayCollectedEnergy" defaultValue:0];
+        if (self.todayCollectedEnergy > 50000 || self.todayCollectedEnergy < 0) {
+            self.todayCollectedEnergy = 0;
+            [self setUserInteger:0 forKey:@"todayCollectedEnergy"];
+        }
+    } else {
+        self.todayCollectedEnergy = 0;
+        [self setUserInteger:0 forKey:@"todayCollectedEnergy"];
+        [self setUserObject:today forKey:@"todayCollectedEnergyDate"];
+    }
+
+    // 全局总开关（默认关闭）、H5 探针开关（严格互斥）、顺序任务等待间隔（3~60秒，默认8秒）
+    self.enableGlobalAutomation = [self userBoolForKey:@"enableGlobalAutomation" defaultValue:NO];
+    BOOL savedProbe = [self userBoolForKey:@"enableProbeLogging" defaultValue:NO];
+    if (self.enableGlobalAutomation && savedProbe) {
+        savedProbe = NO;
+        [self setUserBool:NO forKey:@"enableProbeLogging"];
+    }
+    self.enableProbeLogging = savedProbe;
+    NSInteger savedIntervalSec = [self userIntegerForKey:@"taskIntervalSeconds" defaultValue:8];
+    if (savedIntervalSec < 3) savedIntervalSec = 3;
+    if (savedIntervalSec > 60) savedIntervalSec = 60;
+    self.taskIntervalSeconds = (NSTimeInterval)savedIntervalSec;
+
+    // 各功能子开关与名单配置（全部独立绑定当前 userId）
+    self.enableAutoCollect = [self userBoolForKey:@"enableAutoCollect" defaultValue:NO];
+    NSInteger savedSpeedMode = [self userIntegerForKey:@"collectSpeedMode" defaultValue:0];
+    self.collectSpeedMode = (savedSpeedMode >= 0 && savedSpeedMode <= 2) ? savedSpeedMode : 0;
+    self.enableSelfCollect = [self userBoolForKey:@"enableSelfCollect" defaultValue:YES];
+    self.enableCollectWateringBubbles = [self userBoolForKey:@"enableCollectWateringBubbles" defaultValue:NO];
+    self.enableAutoRain = [self userBoolForKey:@"enableAutoRain" defaultValue:self.enableAutoCollect];
+    self.enableAutoEarn = [self userBoolForKey:@"enableAutoEarn" defaultValue:YES];
+    self.enableAutoRevive = [self userBoolForKey:@"enableAutoRevive" defaultValue:YES];
+    self.enableCleanOcean = [self userBoolForKey:@"enableCleanOcean" defaultValue:YES];
+    self.enableAutoOceanTasks = [self userBoolForKey:@"enableAutoOceanTasks" defaultValue:YES];
+    self.enableAutoRewardTasks = [self userBoolForKey:@"enableAutoRewardTasks" defaultValue:YES];
+    self.rewardTaskStartTime = [self userStringForKey:@"rewardTaskStartTime"] ?: @"07:00";
+    self.enableAutoAIFish = [self userBoolForKey:@"enableAutoAIFish" defaultValue:YES];
+    self.enableAutoDodoTasks = [self userBoolForKey:@"enableAutoDodoTasks" defaultValue:YES];
+    self.enableAutoFarmTasks = [self userBoolForKey:@"enableAutoFarmTasks" defaultValue:YES];
+    self.enableAutoGoldenBean = [self userBoolForKey:@"enableAutoGoldenBean" defaultValue:YES];
+    self.enableAutoManor = [self userBoolForKey:@"enableAutoManor" defaultValue:YES];
+    self.enableAutoPatrol = NO;
+    self.enableAutoPatrolNew = [self userBoolForKey:@"enableAutoPatrolNew" defaultValue:YES];
+    self.enableAutoEcoLife = [self userBoolForKey:@"enableAutoEcoLife" defaultValue:YES];
+    self.enableBackgroundLoop = [self userBoolForKey:@"enableBackgroundLoop" defaultValue:YES];
+    self.enableScheduledCollect = [self userBoolForKey:@"enableScheduledCollect" defaultValue:NO];
+    self.scheduledTimes = [self userArrayForKey:@"scheduledCollectTimes"] ?: @[];
+    self.enableAutoWater = [self userBoolForKey:@"enableAutoWater" defaultValue:NO];
+    self.enableWaterOnLaunch = [self userBoolForKey:@"enableWaterOnLaunch" defaultValue:NO];
+    self.waterReminderEnabled = [self userBoolForKey:@"waterReminderEnabled" defaultValue:YES];
+    NSInteger waterEnergyId = [self userIntegerForKey:@"waterEnergyId" defaultValue:39];
+    self.waterEnergyId = (waterEnergyId >= 39 && waterEnergyId <= 42) ? waterEnergyId : 39;
+    self.waterFriendIds = [self userArrayForKey:@"waterFriendIds"] ?: @[];
+    self.energyRainGrantFriends = [self userArrayForKey:@"energyRainGrantFriends"] ?: @[];
+    self.enableManorHire = [self userBoolForKey:@"enableManorHire" defaultValue:NO];
+    self.manorHireFriendIds = [self userArrayForKey:@"manorHireFriendIds"] ?: @[];
+    self.waterScheduledTimes = [self userArrayForKey:@"waterScheduledTimes"] ?: @[];
+    NSInteger bgMin = [self userIntegerForKey:@"backgroundIntervalMinutes" defaultValue:5];
+    if (bgMin < 1) bgMin = 1;
+    self.collectInterval = (NSTimeInterval)(bgMin * 60);
+
+    // 庄园缓存状态
+    self.lastManorFarmId = [self userStringForKey:@"antforest_lastManorFarmId"] ?: @"";
+    self.lastManorFoodStock = [self userIntegerForKey:@"antforest_lastManorFoodStock" defaultValue:0];
+    self.lastManorFoodStockLimit = [self userIntegerForKey:@"antforest_lastManorFoodStockLimit" defaultValue:0];
+
+    initDailyTaskCache();
+    [[AFStepSimulator shared] switchToUserId:resolvedUid];
+
+    if ([self isProbeActive] && self.probeActivationHandler) {
+        self.probeActivationHandler();
+    }
+    [self syncTimersWithGlobalSwitch];
+}
+
+- (void)switchToUserId:(NSString *)newUserId preservingBridge:(nullable id)activeBridge {
+    if (![newUserId isKindOfClass:NSString.class] || !newUserId.length || [newUserId isEqualToString:@"default"]) return;
+    NSString *oldUid = self.activeProfileUserId;
+    if ([oldUid isEqualToString:newUserId]) {
+        if (![self.myUserId isEqualToString:newUserId]) {
+            self.myUserId = newUserId;
+        }
+        return;
+    }
+
+    // 落盘保存旧账号日志，防止切号丢最后几条日志
+    if (oldUid.length && self.logRecord.count > 0) {
+        NSArray *logSnap = nil;
+        @synchronized (self) { logSnap = [self.logRecord copy]; }
+        NSData *logData = [NSKeyedArchiver archivedDataWithRootObject:logSnap requiringSecureCoding:NO error:nil];
+        if (logData) {
+            [[NSUserDefaults standardUserDefaults] setObject:logData forKey:[self userDefaultsKey:@"logRecord" forUserId:oldUid]];
+        }
+    }
+
+    BOOL wasRealAccount = (oldUid.length > 0 && ![oldUid isEqualToString:@"default"]);
+    [self resetInMemoryRuntimeStateForAccountSwitch];
+
+    if (wasRealAccount) {
+        // 真正跨账号切换时，清空旧账号绑定的各子页面 Bridge，仅保留当前正在回包的桥接
+        self.rewardTaskBridge = nil;
+        self.rewardTaskH5Url = @"";
+        self.oceanBridge = nil;
+        self.oceanH5Url = @"";
+        self.aiFishBridge = nil;
+        self.aiFishH5Url = @"";
+        self.dodoBridge = nil;
+        self.dodoH5Url = @"";
+        self.farmBridge = nil;
+        self.farmH5Url = @"";
+        self.goldenBeanBridge = nil;
+        self.goldenBeanH5Url = @"";
+        self.monopolyBridge = nil;
+        self.monopolyH5Url = @"";
+        self.lotteryBridge = nil;
+        self.lotteryH5Url = @"";
+        self.manorBridge = nil;
+        self.manorH5Url = @"";
+        if (activeBridge) {
+            self.jsBridge = activeBridge;
+        } else {
+            self.jsBridge = nil;
+        }
+    } else if (activeBridge && !self.jsBridge) {
+        self.jsBridge = activeBridge;
+    }
+
+    [self migrateLegacyFlatDataToUserId:newUserId];
+    [self loadProfileForUserId:newUserId];
+
+    [self recordStage:[NSString stringWithFormat:@"账号 · 已%@账号档案（%@）| 总开关=%@ | 间隔=%lds | 探针=%@",
+                       wasRealAccount ? @"切换" : @"识别",
+                       [self maskedActiveUserDisplay],
+                       self.enableGlobalAutomation ? @"开" : @"关",
+                       (long)self.taskIntervalSeconds,
+                       [self isProbeActive] ? @"开" : @"关"]];
+
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [[NSNotificationCenter defaultCenter] postNotificationName:@"AntForestAccountSwitched" object:self userInfo:@{@"userId": newUserId}];
+        [[NSNotificationCenter defaultCenter] postNotificationName:@"AntForestGlobalStateChanged" object:self];
+        [[NSNotificationCenter defaultCenter] postNotificationName:@"WaterFriendListUpdated" object:nil];
+        [[NSNotificationCenter defaultCenter] postNotificationName:@"AntForestLogUpdated" object:nil];
+    });
+
+    if (self.enableGlobalAutomation && (self.jsBridge || self.oceanBridge || self.manorBridge || self.farmBridge)) {
+        NSUInteger epoch = self.accountEpoch;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1200 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
+            if (!self.enableGlobalAutomation || self.accountEpoch != epoch) return;
+            if (self.enableWaterOnLaunch && self.waterFriendIds.count > 0 && !waterLaunchAttempted) {
+                [self startLaunchWateringThenCollect];
+            } else {
+                [self enqueueFullAutomationCycleWithRush:NO reason:@"账号载入自动扫描"];
+            }
+        });
+    }
+}
+
+- (NSString *)maskedActiveUserDisplay {
+    NSString *uid = self.activeProfileUserId;
+    if (!uid.length || [uid isEqualToString:@"default"]) {
+        return @"未识别账号";
+    }
+    if (uid.length > 8) {
+        return [NSString stringWithFormat:@"%@****%@", [uid substringToIndex:4], [uid substringFromIndex:uid.length - 4]];
+    }
+    return uid;
+}
+
+#pragma mark - Global Master Switch & H5 Probe Mutual Exclusion
+
+- (BOOL)setGlobalAutomationEnabled:(BOOL)enabled triggerImmediateScan:(BOOL)triggerScan {
+    self.enableGlobalAutomation = enabled;
+    [self setUserBool:enabled forKey:@"enableGlobalAutomation"];
+
+    if (enabled) {
+        // 严格互斥：打开自动化总开关时自动关闭 H5 探针抓包，避免脚本 RPC 污染手动操作抓包数据
+        if (self.enableProbeLogging) {
+            self.enableProbeLogging = NO;
+            [self setUserBool:NO forKey:@"enableProbeLogging"];
+            [self recordStage:@"探针 · 开启自动化总开关时已自动关闭 H5 探针抓包（互斥保护）"];
+        }
+        [self syncTimersWithGlobalSwitch];
+        [self recordStage:[NSString stringWithFormat:@"总控 · 自动化总开关已开启（单轨顺序执行，任务间隔 %lds）", (long)self.taskIntervalSeconds]];
+        if (triggerScan) {
+            [self probeAndRestoreBridges];
+            if (self.jsBridge || self.oceanBridge || self.manorBridge || self.farmBridge) {
+                if (self.enableWaterOnLaunch && self.waterFriendIds.count > 0 && !waterLaunchAttempted) {
+                    [self startLaunchWateringThenCollect];
+                } else {
+                    [self enqueueFullAutomationCycleWithRush:NO reason:@"总开关开启立即扫描"];
+                }
+            } else {
+                [self recordStage:@"总控 · 总开关已开启，等待进入森林/海洋/庄园绑定 H5 桥接后自动开始"];
+            }
+        }
+    } else {
+        [self pauseAllAutomations];
+        [self recordStage:@"总控 · 自动化总开关已关闭（全部定时与排队任务已停止，子开关配置已保留）"];
+    }
+
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [[NSNotificationCenter defaultCenter] postNotificationName:@"AntForestGlobalStateChanged" object:self];
+    });
+    return self.enableGlobalAutomation;
+}
+
+- (BOOL)setProbeLoggingEnabled:(BOOL)enabled {
+    if (enabled && self.enableGlobalAutomation) {
+        // 严格互斥：总开关开启时拒绝启用探针
+        self.enableProbeLogging = NO;
+        [self setUserBool:NO forKey:@"enableProbeLogging"];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [[NSNotificationCenter defaultCenter] postNotificationName:@"AntForestGlobalStateChanged" object:self];
+        });
+        return NO;
+    }
+
+    self.enableProbeLogging = enabled;
+    [self setUserBool:enabled forKey:@"enableProbeLogging"];
+    if (enabled) {
+        if (self.probeActivationHandler) {
+            self.probeActivationHandler();
+        }
+        [self recordStage:@"探针 · H5 探针抓包已启用（总开关已关，仅捕获手动操作调用参数与结果）"];
+    } else {
+        [self recordStage:@"探针 · H5 探针抓包已关闭"];
+    }
+
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [[NSNotificationCenter defaultCenter] postNotificationName:@"AntForestGlobalStateChanged" object:self];
+    });
+    return YES;
+}
+
+- (void)pauseAllAutomations {
+    [self.autoCollectTimer invalidate];
+    self.autoCollectTimer = nil;
+    [self.scheduledCollectTimer invalidate];
+    self.scheduledCollectTimer = nil;
+    [self.scheduledWaterTimer invalidate];
+    self.scheduledWaterTimer = nil;
+
+    // 取消单轨串行调度队列
+    afSerialRunToken++;
+    [afSerialTaskQueue removeAllObjects];
+    afSerialTaskActive = NO;
+    afSerialWaitingGap = NO;
+    afCurrentSerialTaskId = nil;
+    self.currentSerialTaskName = nil;
+    self.isSerialQueueRunning = NO;
+
+    // 停止森林扫描与找能量
+    self.isScanRunning = NO;
+    takeLookRunning = NO;
+    takeLookWaitingForFriend = NO;
+    takeLookCurrentFriendId = nil;
+    takeLookRequestToken++;
+    selfPriorityPending = NO;
+    [deferredFriendRankIds removeAllObjects];
+    deferredRankedFriendIds = nil;
+
+    // 若当前浇水为自动浇水（非用户手动触发），一并停止
+    if (waterRunning && ![waterRunReason containsString:@"手动"]) {
+        waterRunning = NO;
+        waterAwaitingHome = NO;
+        waterAwaitingLimit = NO;
+        waterAwaitingTransfer = NO;
+        waterRequestToken++;
+        waterQueue = nil;
+        waterCurrentUserId = nil;
+        waterCurrentBizNo = nil;
+    }
+
+    // 停止复活、海洋、任务队列、能量雨、打地鼠、光盘、庄园自动状态
+    reviveRunning = NO;
+    reviveCurrentUserId = nil;
+    reviveRequestToken++;
+    [reviveQueue removeAllObjects];
+    [reviveQueuedIds removeAllObjects];
+    sReviveRobFlagBatchesPending = 0;
+
+    oceanRunning = NO;
+    oceanCurrentUserId = nil;
+    oceanRequestToken++;
+    [oceanQueue removeAllObjects];
+    sOceanFillBatchesPending = 0;
+
+    vitalityTaskRunning = NO;
+    [vitalityTaskQueue removeAllObjects];
+    sVitalityRefreshPending = NO;
+    sSerialRoutineRunning = NO;
+    sSerialRoutineSilentScout = NO;
+    sSerialRoutineRunToken++;
+    sGbRunning = NO;
+    sGbTaskQueueRunning = NO;
+    sGbMinerTrialActive = NO;
+    sGbPendingEggLeft = 0;
+    [sGbTaskQueue removeAllObjects];
+
+    sEnergyRainHomePending = NO;
+    sEnergyRainInProgress = NO;
+    sEnergyRainSettlePending = NO;
+    sEnergyRainGrantListPending = NO;
+    sEnergyRainGrantPending = NO;
+
+    sWhackMoleStartPending = NO;
+    sWhackMoleSettlePending = NO;
+    sWhackMoleInProgress = NO;
+
+    sEcoLifeInProgress = NO;
+    sEcoLifeHomePending = NO;
+    sEcoLifeOpenPending = NO;
+    sEcoLifeDishQueryPending = NO;
+    sEcoLifeUploadBeforePending = NO;
+    sEcoLifeUploadAfterPending = NO;
+    sEcoLifeDishTickPending = NO;
+
+    sOceanQuizGetPending = NO;
+    sOceanQuizSubmitPending = NO;
+
+    sManorDrawRunning = NO;
+    sManorDrawRunToken++;
+    sManorHirePending = NO;
+    sManorHireNeededCount = 0;
+    [sManorHireCandidateQueue removeAllObjects];
+    sManorHireProbeToken++;
+    sManorActionInFlightUntil = 0;
+}
+
+- (void)syncTimersWithGlobalSwitch {
+    if (!self.enableGlobalAutomation) {
+        [self.autoCollectTimer invalidate];
+        self.autoCollectTimer = nil;
+        [self.scheduledCollectTimer invalidate];
+        self.scheduledCollectTimer = nil;
+        [self.scheduledWaterTimer invalidate];
+        self.scheduledWaterTimer = nil;
+        return;
+    }
+
+    if (self.enableAutoCollect && self.enableBackgroundLoop) {
+        [self startAutoCollectTimerWithInterval:self.collectInterval > 0 ? self.collectInterval : 300];
+    } else {
+        [self stopAutoCollectTimer];
+    }
+
+    if (self.enableAutoCollect) {
+        [self startScheduledCollectTimer];
+    } else {
+        [self.scheduledCollectTimer invalidate];
+        self.scheduledCollectTimer = nil;
+    }
+
+    if (self.enableAutoWater) {
+        [self startScheduledWaterTimer];
+    } else {
+        [self.scheduledWaterTimer invalidate];
+        self.scheduledWaterTimer = nil;
+    }
+}
+
+#pragma mark - Strict Single-Track Serial Task Scheduler
+
+- (void)enqueueSerialTaskWithId:(NSString *)taskId
+                           name:(NSString *)displayName
+                    isBusyBlock:(nullable BOOL (^)(void))isBusyBlock
+                  minObserveSec:(NSTimeInterval)minObserveSec
+                     timeoutSec:(NSTimeInterval)timeoutSec
+                     startBlock:(void (^)(void))startBlock {
+    if (!taskId.length || !startBlock) return;
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [self enqueueSerialTaskWithId:taskId name:displayName isBusyBlock:isBusyBlock minObserveSec:minObserveSec timeoutSec:timeoutSec startBlock:startBlock];
+        });
+        return;
+    }
+    if (!self.enableGlobalAutomation) return;
+    if (!afSerialTaskQueue) afSerialTaskQueue = [NSMutableArray array];
+
+    // 去重：已在执行或已在队中的同 ID 任务不重复入队
+    if ([afCurrentSerialTaskId isEqualToString:taskId]) return;
+    for (NSDictionary *item in afSerialTaskQueue) {
+        if ([item[@"id"] isEqualToString:taskId]) return;
+    }
+
+    NSMutableDictionary *entry = [NSMutableDictionary dictionary];
+    entry[@"id"] = [taskId copy];
+    entry[@"name"] = [displayName ?: taskId copy];
+    entry[@"minObserve"] = @(MAX(1.0, minObserveSec));
+    entry[@"timeout"] = @(MAX(5.0, timeoutSec));
+    entry[@"start"] = [startBlock copy];
+    if (isBusyBlock) {
+        entry[@"isBusy"] = [isBusyBlock copy];
+    }
+    [afSerialTaskQueue addObject:entry];
+
+    if (!afSerialTaskActive && !afSerialWaitingGap) {
+        [self afProcessNextSerialTask];
+    }
+}
+
+- (void)enqueuePageTaskWithId:(NSString *)taskId
+                         name:(NSString *)displayName
+                  isBusyBlock:(nullable BOOL (^)(void))isBusyBlock
+                minObserveSec:(NSTimeInterval)minObserveSec
+                   timeoutSec:(NSTimeInterval)timeoutSec
+                   startBlock:(void (^)(void))startBlock {
+    if (!self.enableGlobalAutomation) return;
+    [self enqueueSerialTaskWithId:taskId
+                             name:displayName
+                      isBusyBlock:isBusyBlock
+                    minObserveSec:minObserveSec
+                       timeoutSec:timeoutSec
+                       startBlock:startBlock];
+}
+
+- (void)afProcessNextSerialTask {
+    if (!self.enableGlobalAutomation) {
+        [afSerialTaskQueue removeAllObjects];
+        afSerialTaskActive = NO;
+        afSerialWaitingGap = NO;
+        afCurrentSerialTaskId = nil;
+        self.currentSerialTaskName = nil;
+        self.isSerialQueueRunning = NO;
+        [[NSNotificationCenter defaultCenter] postNotificationName:@"AntForestGlobalStateChanged" object:self];
+        return;
+    }
+    if (!afSerialTaskQueue.count) {
+        afSerialTaskActive = NO;
+        afSerialWaitingGap = NO;
+        afCurrentSerialTaskId = nil;
+        self.currentSerialTaskName = nil;
+        self.isSerialQueueRunning = NO;
+        [self recordStage:@"调度 · 本轮串行任务队列已全部执行完毕"];
+        [[NSNotificationCenter defaultCenter] postNotificationName:@"AntForestGlobalStateChanged" object:self];
+        return;
+    }
+
+    NSDictionary *entry = afSerialTaskQueue.firstObject;
+    [afSerialTaskQueue removeObjectAtIndex:0];
+
+    afSerialTaskActive = YES;
+    afSerialWaitingGap = NO;
+    self.isSerialQueueRunning = YES;
+    afCurrentSerialTaskId = entry[@"id"];
+    self.currentSerialTaskName = entry[@"name"];
+    [[NSNotificationCenter defaultCenter] postNotificationName:@"AntForestGlobalStateChanged" object:self];
+
+    NSUInteger token = afSerialRunToken;
+    NSUInteger epoch = self.accountEpoch;
+    NSTimeInterval startedAt = [[NSDate date] timeIntervalSince1970];
+    NSTimeInterval minObserve = [entry[@"minObserve"] doubleValue];
+    NSTimeInterval timeout = [entry[@"timeout"] doubleValue];
+    BOOL (^isBusyBlock)(void) = entry[@"isBusy"];
+    void (^startBlock)(void) = entry[@"start"];
+
+    [self recordStage:[NSString stringWithFormat:@"调度 · 开始执行任务：%@（剩余排队 %lu 项）", entry[@"name"], (unsigned long)afSerialTaskQueue.count]];
+    @try {
+        if (startBlock) startBlock();
+    } @catch (NSException *e) {
+        NSLog(@"[AntForestPort] Serial task %@ exception: %@", entry[@"id"], e);
+    }
+
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(minObserve * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        [self afPollCurrentSerialTaskWithToken:token epoch:epoch startedAt:startedAt timeout:timeout isBusyBlock:isBusyBlock idleStreak:0];
+    });
+}
+
+- (void)afPollCurrentSerialTaskWithToken:(NSUInteger)token
+                                   epoch:(NSUInteger)epoch
+                               startedAt:(NSTimeInterval)startedAt
+                                 timeout:(NSTimeInterval)timeout
+                             isBusyBlock:(nullable BOOL (^)(void))isBusyBlock
+                              idleStreak:(NSInteger)idleStreak {
+    if (!self.enableGlobalAutomation || token != afSerialRunToken || epoch != self.accountEpoch) {
+        return;
+    }
+
+    NSTimeInterval elapsed = [[NSDate date] timeIntervalSince1970] - startedAt;
+    BOOL busy = isBusyBlock ? isBusyBlock() : NO;
+
+    if (busy && elapsed < timeout) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            [self afPollCurrentSerialTaskWithToken:token epoch:epoch startedAt:startedAt timeout:timeout isBusyBlock:isBusyBlock idleStreak:0];
+        });
+        return;
+    }
+    if (!busy && idleStreak < 1 && elapsed < timeout) {
+        // 连续两次空闲确认，避免刚发出 RPC 等待回包的瞬间被误判为空闲
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            [self afPollCurrentSerialTaskWithToken:token epoch:epoch startedAt:startedAt timeout:timeout isBusyBlock:isBusyBlock idleStreak:idleStreak + 1];
+        });
+        return;
+    }
+
+    afSerialTaskActive = NO;
+    afCurrentSerialTaskId = nil;
+
+    if (!afSerialTaskQueue.count) {
+        afSerialWaitingGap = NO;
+        self.currentSerialTaskName = nil;
+        self.isSerialQueueRunning = NO;
+        [self recordStage:@"调度 · 本轮串行任务队列已全部执行完毕"];
+        [[NSNotificationCenter defaultCenter] postNotificationName:@"AntForestGlobalStateChanged" object:self];
+        return;
+    }
+
+    NSTimeInterval gap = MAX(3.0, MIN(60.0, self.taskIntervalSeconds > 0 ? self.taskIntervalSeconds : 8.0));
+    afSerialWaitingGap = YES;
+    NSString *nextName = afSerialTaskQueue.firstObject[@"name"] ?: @"下一项任务";
+    self.currentSerialTaskName = [NSString stringWithFormat:@"等待 %.0fs -> %@", gap, nextName];
+    [[NSNotificationCenter defaultCenter] postNotificationName:@"AntForestGlobalStateChanged" object:self];
+    [self recordStage:[NSString stringWithFormat:@"调度 · 等待 %.0f 秒后继续执行：%@", gap, nextName]];
+
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(gap * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        if (!self.enableGlobalAutomation || token != afSerialRunToken || epoch != self.accountEpoch) {
+            return;
+        }
+        afSerialWaitingGap = NO;
+        [self afProcessNextSerialTask];
+    });
+}
+
+- (void)enqueueManorSerialStepsIncludeActiveTasks:(BOOL)includeActiveTasks {
+    if (!self.enableGlobalAutomation || !self.enableAutoManor) return;
+    if (!self.manorBridge && !self.jsBridge) return;
+
+    __weak typeof(self) weakSelf = self;
+    BOOL (^manorBusy)(void) = ^BOOL {
+        NSTimeInterval now = [[NSDate date] timeIntervalSince1970];
+        return sManorHirePending || (now < sManorActionInFlightUntil);
+    };
+
+    [self enqueueSerialTaskWithId:@"manor_home"
+                             name:@"蚂蚁庄园·巡检与喂食"
+                      isBusyBlock:manorBusy
+                    minObserveSec:2.5
+                       timeoutSec:25.0
+                       startBlock:^{
+                           [weakSelf enterManorFarm];
+                       }];
+
+    if (!includeActiveTasks) return;
+
+    [self enqueueSerialTaskWithId:@"manor_sign"
+                             name:@"蚂蚁庄园·每日签到"
+                      isBusyBlock:manorBusy
+                    minObserveSec:2.0
+                       timeoutSec:15.0
+                       startBlock:^{
+                           [weakSelf signManorDaily];
+                       }];
+
+    [self enqueueSerialTaskWithId:@"manor_quiz"
+                             name:@"蚂蚁庄园·小课堂答题"
+                      isBusyBlock:manorBusy
+                    minObserveSec:2.0
+                       timeoutSec:20.0
+                       startBlock:^{
+                           [weakSelf runManorDailyQuizBackground];
+                       }];
+
+    [self enqueueSerialTaskWithId:@"manor_kitchen"
+                             name:@"蚂蚁庄园·小鸡厨房"
+                      isBusyBlock:manorBusy
+                    minObserveSec:3.0
+                       timeoutSec:18.0
+                       startBlock:^{
+                           [weakSelf runManorKitchenBackground];
+                       }];
+
+    [self enqueueSerialTaskWithId:@"manor_tasks"
+                             name:@"蚂蚁庄园·饲料任务"
+                      isBusyBlock:manorBusy
+                    minObserveSec:2.5
+                       timeoutSec:30.0
+                       startBlock:^{
+                           [weakSelf queryManorFarmTasks];
+                       }];
+
+    [self enqueueSerialTaskWithId:@"manor_draw"
+                             name:@"蚂蚁庄园·装扮抽抽乐"
+                      isBusyBlock:^BOOL {
+                          NSTimeInterval now = [[NSDate date] timeIntervalSince1970];
+                          return sManorDrawRunning || (now < sManorActionInFlightUntil);
+                      }
+                    minObserveSec:2.5
+                       timeoutSec:50.0
+                       startBlock:^{
+                           [weakSelf runManorDrawMachineBackground];
+                       }];
+}
+
+- (void)afEnqueueCycleStepsWithRush:(BOOL)isRush {
+    if (!self.enableGlobalAutomation) return;
+    __weak typeof(self) weakSelf = self;
+
+    // 1. 森林能量扫描（优先执行；适配三档安全节奏，单步超时放宽至 95 秒）
+    if (self.enableAutoCollect && (self.jsBridge || self.oceanBridge)) {
+        [self enqueueSerialTaskWithId:@"forest_scan"
+                                 name:@"森林能量扫描"
+                          isBusyBlock:^BOOL {
+                              return weakSelf.isScanRunning || takeLookRunning || selfPriorityPending;
+                          }
+                        minObserveSec:2.5
+                           timeoutSec:95.0
+                           startBlock:^{
+                               [weakSelf runForestEnergyScanOnlyWithRush:isRush];
+                           }];
+    }
+
+    // 00:00~00:30 / 07:00~07:30 黄金收取静默窗：仅执行森林能量扫描，保障全速抢能量
+    if (isEnergyPriorityQuietWindow()) {
+        return;
+    }
+
+    // 2. 蚂蚁庄园独立持续照看（不受森林风控冷却阻断，自带防风控降频与满盆进食休眠）
+    if (self.enableAutoManor && !isManorRiskRestricted() && (self.manorBridge || self.jsBridge)) {
+        [self enqueueSerialTaskWithId:@"manor_monitor"
+                                 name:@"蚂蚁庄园·持续照看"
+                          isBusyBlock:^BOOL {
+                              NSTimeInterval nowM = [[NSDate date] timeIntervalSince1970];
+                              return sManorHirePending || (nowM < sManorActionInFlightUntil);
+                          }
+                        minObserveSec:2.0
+                           timeoutSec:25.0
+                           startBlock:^{
+                               [weakSelf runManorBackgroundMonitor];
+                           }];
+    }
+
+    // 森林风控冷却期间跳过好友复活、海洋与森林日常任务
+    if (isForestFriendRestricted()) {
+        return;
+    }
+
+    // 3. 神奇海洋独立持续监控（全天按节奏清理垃圾、收海洋能量球与惊喜拼图，未满 20 位前错峰帮好友清理）
+    if (self.enableCleanOcean && isWithinTaskActiveHours() && (self.oceanBridge || self.jsBridge)) {
+        [self enqueueSerialTaskWithId:@"ocean_monitor"
+                                 name:@"神奇海洋·持续监控"
+                          isBusyBlock:^BOOL {
+                              return oceanRunning || sOceanFillBatchesPending > 0;
+                          }
+                        minObserveSec:2.0
+                           timeoutSec:60.0
+                           startBlock:^{
+                               [weakSelf runOceanBackgroundMonitor];
+                           }];
+    }
+
+    // 4. 过期能量复活（2 小时降频 + 每日最多 3 次全量探测）
+    if (self.enableAutoRevive && self.jsBridge && isWithinReviveHours() && reviveDailyCount() < 6) {
+        [self enqueueSerialTaskWithId:@"forest_revive"
+                                 name:@"过期能量复活"
+                          isBusyBlock:^BOOL {
+                              return reviveRunning || sReviveRobFlagBatchesPending > 0;
+                          }
+                        minObserveSec:2.5
+                           timeoutSec:60.0
+                           startBlock:^{
+                               [weakSelf scanFriendsForReviveViaRobFlag];
+                           }];
+    }
+
+    // 5. 日常模块三级智能调度（全部通过单轨顺序队列串行执行，每项间隔按用户设置 taskIntervalSeconds）：
+    //   模式 0（每日首轮全量）：完整串行跑完 12 个模块（含金豆夺宝、芭芭农场、装扮抽抽乐、V2 刮刮卡等）；
+    //   模式 1（静默查漏补缺）：首轮后 15~25 分钟静默复核补漏（最多 2 次）；
+    //   模式 2（低频新任务静默侦察）：封板后常规循环不再重复全扫，仅每隔 >= 4 小时（每日最多 2 次）静默侦察新任务。
+    if (!isWithinTaskActiveHours()) return;
+
+    NSTimeInterval nowSec = [[NSDate date] timeIntervalSince1970];
+    NSString *today = getCurrentDateString();
+    if (!sLastRoutineActiveDay.length) {
+        sLastRoutineActiveDay = [self userStringForKey:@"serialRoutineLastActiveDay"];
+    }
+    if (!sLastRoutineCompletedDay.length) {
+        sLastRoutineCompletedDay = [self userStringForKey:@"serialRoutineCompletedDay"];
+    }
+    if (sLastSerialRoutineCompletedAt <= 0) {
+        id v = [self userObjectForKey:@"serialRoutineLastCompletedAt"];
+        if ([v respondsToSelector:@selector(doubleValue)]) sLastSerialRoutineCompletedAt = [v doubleValue];
+    }
+    if (sSerialRoutineStartedAt <= 0) {
+        id v = [self userObjectForKey:@"serialRoutineLastStartedAt"];
+        if ([v respondsToSelector:@selector(doubleValue)]) sSerialRoutineStartedAt = [v doubleValue];
+    }
+    if (!sSerialGapFillDay.length) {
+        sSerialGapFillDay = [self userStringForKey:@"serialRoutineGapFillDay"];
+        if ([sSerialGapFillDay isEqualToString:today]) {
+            sSerialGapFillPending = [self userBoolForKey:@"serialRoutineGapFillPending" defaultValue:NO];
+            sSerialGapFillCountToday = [self userIntegerForKey:@"serialRoutineGapFillCount" defaultValue:0];
+        }
+    }
+    if (![sSerialGapFillDay isEqualToString:today]) {
+        sSerialGapFillDay = [today copy];
+        sSerialGapFillPending = NO;
+        sSerialGapFillCountToday = 0;
+        sManorSkippedInRound1 = NO;
+    }
+    if (!sSerialScoutDay.length) {
+        sSerialScoutDay = [self userStringForKey:@"serialRoutineScoutDay"];
+        if ([sSerialScoutDay isEqualToString:today]) {
+            sSerialScoutCountToday = [self userIntegerForKey:@"serialRoutineScoutCount" defaultValue:0];
+            id v = [self userObjectForKey:@"serialRoutineLastScoutAt"];
+            if ([v respondsToSelector:@selector(doubleValue)]) sLastSerialScoutAt = [v doubleValue];
+        }
+    }
+    if (![sSerialScoutDay isEqualToString:today]) {
+        sSerialScoutDay = [today copy];
+        sSerialScoutCountToday = 0;
+        sLastSerialScoutAt = 0;
+    }
+
+    NSInteger runMode = -1; // -1=今日已封板暂不执行, 0=首轮全量, 1=静默补漏, 2=低频静默侦察
+    BOOL isNewActiveDay = ![sLastRoutineActiveDay isEqualToString:today];
+    if ([sLastRoutineCompletedDay isEqualToString:today]) {
+        NSTimeInterval lastFinishAnchor = MAX(sLastSerialRoutineCompletedAt, sLastSerialScoutAt);
+        if (sSerialGapFillPending && sSerialGapFillCountToday < 2) {
+            if ((lastFinishAnchor <= 0 || (nowSec - lastFinishAnchor >= sSerialGapFillMinWaitSec)) &&
+                (sSerialRoutineStartedAt <= 0 || (nowSec - sSerialRoutineStartedAt >= 600.0))) {
+                runMode = 1;
+            }
+        } else if (sSerialScoutCountToday < 2) {
+            if ((lastFinishAnchor <= 0 || (nowSec - lastFinishAnchor >= 14400.0)) &&
+                (sSerialRoutineStartedAt <= 0 || (nowSec - sSerialRoutineStartedAt >= 600.0))) {
+                runMode = 2;
+            }
+        }
+    } else {
+        if (isNewActiveDay || sSerialRoutineStartedAt <= 0 || (nowSec - sSerialRoutineStartedAt >= 300.0)) {
+            runMode = 0;
+        }
+    }
+    if (runMode < 0) return;
+
+    sSerialRoutineStartedAt = nowSec;
+    sSerialRoutineSilentScout = (runMode != 0);
+    sSerialRoutineHadWork = NO;
+    sSerialRoutineHitRefreshCap = NO;
+    if (runMode == 0) {
+        sManorSkippedInRound1 = (self.enableAutoManor && isManorRiskRestricted());
+        [self setUserObject:@(nowSec) forKey:@"serialRoutineLastStartedAt"];
+        if (isNewActiveDay) {
+            sLastRoutineActiveDay = [today copy];
+            [self setUserObject:today forKey:@"serialRoutineLastActiveDay"];
+            [self recordStage:[NSString stringWithFormat:@"日常任务：%@活跃期开启，按单轨顺序队列串行调度（能量雨 → 打地鼠 → 光盘 → 蚂蚁庄园 → 金豆夺宝 → 芭芭农场 → 领奖励 → 森林寻宝 → 新版保护地 → 神奇海洋 → AI摸鱼 → 神奇物种）...", getTaskActiveStartTimeString()]];
+        }
+    }
+
+    if (runMode == 0) {
+        if (self.enableAutoRain && self.jsBridge) {
+            [self enqueueSerialTaskWithId:@"energy_rain"
+                                     name:@"能量雨"
+                              isBusyBlock:^BOOL {
+                                  return sEnergyRainHomePending || sEnergyRainInProgress || sEnergyRainSettlePending || sEnergyRainGrantListPending || sEnergyRainGrantPending;
+                              }
+                            minObserveSec:2.0
+                               timeoutSec:45.0
+                               startBlock:^{
+                                   [weakSelf runBackgroundEnergyRainWithForce:YES];
+                               }];
+        }
+
+        if (self.enableAutoEarn && self.jsBridge) {
+            [self enqueueSerialTaskWithId:@"whack_mole"
+                                     name:@"打地鼠"
+                              isBusyBlock:^BOOL {
+                                  return sWhackMoleStartPending || sWhackMoleSettlePending || sWhackMoleInProgress;
+                              }
+                            minObserveSec:2.0
+                               timeoutSec:45.0
+                               startBlock:^{
+                                   [weakSelf runBackgroundWhackMoleWithForce:YES];
+                               }];
+        }
+
+        if (self.enableAutoEcoLife && self.jsBridge) {
+            [self enqueueSerialTaskWithId:@"eco_life"
+                                     name:@"绿色生活与光盘行动"
+                              isBusyBlock:^BOOL {
+                                  return sEcoLifeInProgress || sEcoLifeHomePending || sEcoLifeOpenPending || sEcoLifeDishQueryPending || sEcoLifeUploadBeforePending || sEcoLifeUploadAfterPending || sEcoLifeDishTickPending;
+                              }
+                            minObserveSec:2.5
+                               timeoutSec:45.0
+                               startBlock:^{
+                                   [weakSelf runBackgroundEcoLifeWithForce:YES];
+                               }];
+        }
+
+        if (self.enableAutoManor && !isManorRiskRestricted() && (self.manorBridge || self.jsBridge)) {
+            [self enqueueManorSerialStepsIncludeActiveTasks:YES];
+        }
+    } else if (runMode == 1 && self.enableAutoManor && sManorSkippedInRound1 && !isManorRiskRestricted() && (self.manorBridge || self.jsBridge)) {
+        sManorSkippedInRound1 = NO;
+        [self enqueueManorSerialStepsIncludeActiveTasks:YES];
+    }
+
+    // 金豆夺宝安排在芭芭农场之前：零消耗先攒支金豆，紧接着芭芭农场直接解锁抽抽乐攒豆档位与抽奖闭环
+    if (self.enableAutoGoldenBean && (self.goldenBeanBridge || self.farmBridge || self.jsBridge)) {
+        [self enqueueSerialTaskWithId:@"golden_bean"
+                                 name:@"金豆夺宝"
+                          isBusyBlock:^BOOL {
+                              return sGbRunning || sGbTaskQueueRunning;
+                          }
+                        minObserveSec:2.5
+                           timeoutSec:180.0
+                           startBlock:^{
+                               [weakSelf runGoldenBeanAutomationWithForce:YES];
+                           }];
+    }
+
+    if (self.enableAutoFarmTasks && (self.farmBridge || self.jsBridge)) {
+        [self enqueueSerialTaskWithId:@"baba_farm"
+                                 name:@"芭芭农场"
+                          isBusyBlock:^BOOL {
+                              return vitalityTaskRunning || sVitalityRefreshPending;
+                          }
+                        minObserveSec:2.5
+                           timeoutSec:120.0
+                           startBlock:^{
+                               [weakSelf queryFarmTaskListWithForce:YES];
+                           }];
+    }
+
+    if (self.enableAutoRewardTasks && (self.rewardTaskBridge || self.jsBridge)) {
+        [self enqueueSerialTaskWithId:@"reward_vitality"
+                                 name:@"领奖励与活力值任务"
+                          isBusyBlock:^BOOL {
+                              return vitalityTaskRunning || sVitalityRefreshPending;
+                          }
+                        minObserveSec:2.5
+                           timeoutSec:120.0
+                           startBlock:^{
+                               [weakSelf queryVitalityTaskListWithForce:YES];
+                           }];
+
+        [self enqueueSerialTaskWithId:@"reward_lottery"
+                                 name:@"森林寻宝与抽奖"
+                          isBusyBlock:^BOOL {
+                              return vitalityTaskRunning;
+                          }
+                        minObserveSec:2.0
+                           timeoutSec:60.0
+                           startBlock:^{
+                               [weakSelf queryLotteryTaskListWithForce:YES];
+                           }];
+
+        [self enqueueSerialTaskWithId:@"reward_leyuan"
+                                 name:@"绿洲乐园任务"
+                          isBusyBlock:^BOOL {
+                              return vitalityTaskRunning;
+                          }
+                        minObserveSec:2.0
+                           timeoutSec:60.0
+                           startBlock:^{
+                               [weakSelf queryLeyuanTaskListWithForce:YES];
+                           }];
+
+        if (runMode == 0) {
+            [self enqueueSerialTaskWithId:@"reward_gc_extras"
+                                     name:@"森林乐园额外奖励"
+                              isBusyBlock:^BOOL {
+                                  return vitalityTaskRunning;
+                              }
+                            minObserveSec:2.0
+                               timeoutSec:25.0
+                               startBlock:^{
+                                   [weakSelf triggerGameCenterExtrasForScene:@"ANTFOREST_GAME_CENTER"];
+                               }];
+
+            if (self.jsBridge) {
+                [self enqueueSerialTaskWithId:@"reward_pvp"
+                                         name:@"PK 阶段奖励"
+                                  isBusyBlock:^BOOL {
+                                      return ([[NSDate date] timeIntervalSince1970] - sPvpRewardCheckPendingAt < 4.0);
+                                  }
+                                minObserveSec:2.0
+                                   timeoutSec:20.0
+                                   startBlock:^{
+                                       [weakSelf runBackgroundPvpRewardCheckWithForce:NO];
+                                   }];
+            }
+        }
+
+        [self enqueueSerialTaskWithId:@"reward_stage_awards"
+                                 name:@"领奖励·阶梯大奖终审"
+                          isBusyBlock:^BOOL {
+                              return vitalityTaskRunning;
+                          }
+                        minObserveSec:2.0
+                           timeoutSec:25.0
+                           startBlock:^{
+                               if (runMode == 0) {
+                                   [weakSelf queryVitalityTaskListWithForce:YES];
+                                   [weakSelf claimVitalityStageAwardsIfNeeded];
+                               } else if (sSerialRoutineHadWork) {
+                                   [weakSelf claimVitalityStageAwardsIfNeeded];
+                               }
+                           }];
+    }
+
+    if (self.enableAutoPatrolNew && (self.monopolyBridge || self.jsBridge)) {
+        [self enqueueSerialTaskWithId:@"monopoly_patrol"
+                                 name:@"新版保护地大富翁"
+                          isBusyBlock:^BOOL {
+                              return vitalityTaskRunning;
+                          }
+                        minObserveSec:2.5
+                           timeoutSec:60.0
+                           startBlock:^{
+                               [weakSelf queryMonopolyTaskListWithForce:YES];
+                           }];
+    }
+
+    if (runMode == 0 && self.enableCleanOcean && (self.oceanBridge || self.jsBridge)) {
+        [self enqueueSerialTaskWithId:@"ocean_self"
+                                 name:@"神奇海洋·海域自清"
+                          isBusyBlock:nil
+                        minObserveSec:2.0
+                           timeoutSec:15.0
+                           startBlock:^{
+                               [weakSelf cleanMyOceanThoroughly];
+                           }];
+
+        [self enqueueSerialTaskWithId:@"ocean_friends"
+                                 name:@"神奇海洋·好友海域清理"
+                          isBusyBlock:^BOOL {
+                              return oceanRunning || sOceanFillBatchesPending > 0;
+                          }
+                        minObserveSec:2.5
+                           timeoutSec:60.0
+                           startBlock:^{
+                               [weakSelf queryOceanFriendList];
+                           }];
+    }
+
+    if (self.enableAutoOceanTasks && (self.oceanBridge || self.jsBridge)) {
+        [self enqueueSerialTaskWithId:@"ocean_tasks"
+                                 name:@"神奇海洋·日常任务"
+                          isBusyBlock:^BOOL {
+                              return vitalityTaskRunning;
+                          }
+                        minObserveSec:2.5
+                           timeoutSec:60.0
+                           startBlock:^{
+                               [weakSelf queryOceanTaskListWithForce:YES];
+                           }];
+
+        if (runMode == 0) {
+            [self enqueueSerialTaskWithId:@"ocean_quiz"
+                                     name:@"神奇海洋·每日答题"
+                              isBusyBlock:^BOOL {
+                                  return sOceanQuizGetPending || sOceanQuizSubmitPending;
+                              }
+                            minObserveSec:2.0
+                               timeoutSec:25.0
+                               startBlock:^{
+                                   [weakSelf triggerOceanDailyQuizWithForce:NO];
+                               }];
+        }
+    }
+
+    if (self.enableAutoAIFish && self.jsBridge) {
+        [self enqueueSerialTaskWithId:@"ai_fish"
+                                 name:@"AI摸鱼"
+                          isBusyBlock:^BOOL {
+                              return vitalityTaskRunning;
+                          }
+                        minObserveSec:2.5
+                           timeoutSec:60.0
+                           startBlock:^{
+                               [weakSelf queryAIFishTaskListWithForce:YES];
+                           }];
+    }
+
+    if (self.enableAutoDodoTasks && (self.dodoBridge || self.oceanBridge || self.jsBridge)) {
+        [self enqueueSerialTaskWithId:@"dodo_tasks"
+                                 name:@"神奇物种"
+                          isBusyBlock:^BOOL {
+                              return vitalityTaskRunning;
+                          }
+                        minObserveSec:2.5
+                           timeoutSec:60.0
+                           startBlock:^{
+                               [weakSelf queryDodoTaskListWithForce:YES];
+                           }];
+    }
+
+    // 三级智能调度收尾结项：记录本账号当日完成/补漏/侦察状态，封板后常规循环只收能量、清理海洋与照看小鸡
+    [self enqueueSerialTaskWithId:@"routine_finalize"
+                             name:@"日常调度·状态封板"
+                      isBusyBlock:nil
+                    minObserveSec:1.0
+                       timeoutSec:5.0
+                       startBlock:^{
+                           __strong typeof(weakSelf) strongSelf = weakSelf;
+                           if (!strongSelf) return;
+                           sSerialRoutineSilentScout = NO;
+                           NSString *doneDay = getCurrentDateString();
+                           NSTimeInterval doneNow = [[NSDate date] timeIntervalSince1970];
+                           if (runMode == 0) {
+                               sLastSerialRoutineCompletedAt = doneNow;
+                               sLastRoutineCompletedDay = [doneDay copy];
+                               BOOL needGapFill = (sSerialRoutineHitRefreshCap || sSerialRoutineHadWork || sManorSkippedInRound1);
+                               sSerialGapFillDay = [doneDay copy];
+                               sSerialGapFillPending = needGapFill;
+                               sSerialGapFillCountToday = 0;
+                               sSerialGapFillMinWaitSec = sSerialRoutineHitRefreshCap ? 900.0 : 1500.0;
+                               [strongSelf setUserObject:@(sLastSerialRoutineCompletedAt) forKey:@"serialRoutineLastCompletedAt"];
+                               [strongSelf setUserObject:doneDay forKey:@"serialRoutineCompletedDay"];
+                               [strongSelf setUserObject:doneDay forKey:@"serialRoutineGapFillDay"];
+                               [strongSelf setUserBool:needGapFill forKey:@"serialRoutineGapFillPending"];
+                               [strongSelf setUserInteger:0 forKey:@"serialRoutineGapFillCount"];
+                               if (needGapFill) {
+                                   [strongSelf recordStage:@"日常任务：今日首轮全量任务已完成，稍后将静默复核补漏 1 次；其余循环仅保留收能量、清理海洋与照看小鸡"];
+                               } else {
+                                   [strongSelf recordStage:[NSString stringWithFormat:@"日常任务：今日全量模块任务已完成，后续循环仅保留收能量、神奇海洋与蚂蚁庄园照看，并在午后/晚间低频静默侦察新任务（次日 %@ 自动开启新一轮）", getTaskActiveStartTimeString()]];
+                               }
+                           } else if (runMode == 1) {
+                               sLastSerialRoutineCompletedAt = doneNow;
+                               sSerialGapFillDay = [doneDay copy];
+                               sSerialGapFillCountToday++;
+                               if ((sSerialRoutineHitRefreshCap || sSerialRoutineHadWork) && sSerialGapFillCountToday < 2) {
+                                   sSerialGapFillPending = YES;
+                                   sSerialGapFillMinWaitSec = 1200.0;
+                                   [strongSelf recordStage:@"日常任务：静默补漏已补做残留/新解锁任务，20 分钟后将做最后 1 次确认"];
+                               } else {
+                                   sSerialGapFillPending = NO;
+                                   if (sSerialRoutineHadWork) {
+                                       [strongSelf recordStage:@"日常任务：静默补漏已清空残留任务，今日全量任务已完成；后续仅收能量、清理海洋与照看小鸡"];
+                                   }
+                               }
+                               [strongSelf setUserObject:@(sLastSerialRoutineCompletedAt) forKey:@"serialRoutineLastCompletedAt"];
+                               [strongSelf setUserObject:doneDay forKey:@"serialRoutineGapFillDay"];
+                               [strongSelf setUserBool:sSerialGapFillPending forKey:@"serialRoutineGapFillPending"];
+                               [strongSelf setUserInteger:sSerialGapFillCountToday forKey:@"serialRoutineGapFillCount"];
+                           } else {
+                               sSerialScoutDay = [doneDay copy];
+                               sSerialScoutCountToday++;
+                               sLastSerialScoutAt = doneNow;
+                               [strongSelf setUserObject:doneDay forKey:@"serialRoutineScoutDay"];
+                               [strongSelf setUserInteger:sSerialScoutCountToday forKey:@"serialRoutineScoutCount"];
+                               [strongSelf setUserObject:@(doneNow) forKey:@"serialRoutineLastScoutAt"];
+                               if (sSerialRoutineHadWork) {
+                                   [strongSelf recordStage:@"日常任务：静默侦察发现并已自动完成新刷出的任务与奖励"];
+                               }
+                           }
+                       }];
+}
+
+- (void)enqueueFullAutomationCycleWithRush:(BOOL)isRush reason:(nullable NSString *)reason {
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [self enqueueFullAutomationCycleWithRush:isRush reason:reason];
+        });
+        return;
+    }
+    if (!self.enableGlobalAutomation) return;
+    [self probeAndRestoreBridges];
+    if (self.isSerialQueueRunning) {
+        [self recordStage:[NSString stringWithFormat:@"调度 · 串行队列执行中（%@），跳过重复触发（%@）", self.currentSerialTaskName ?: @"进行中", reason ?: @"巡检"]];
+        return;
+    }
+    [self recordStage:[NSString stringWithFormat:@"调度 · 开始单轨顺序排队（%@，间隔 %lds）", reason ?: @"常规巡检", (long)self.taskIntervalSeconds]];
+    [self afEnqueueCycleStepsWithRush:isRush];
+}
+
+- (void)enqueueLaunchWateringThenCycle {
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [self enqueueLaunchWateringThenCycle];
+        });
+        return;
+    }
+    if (!self.enableGlobalAutomation) return;
+    __weak typeof(self) weakSelf = self;
+    [self enqueueSerialTaskWithId:@"launch_water"
+                             name:@"启动自动浇水"
+                      isBusyBlock:^BOOL {
+                          return waterRunning;
+                      }
+                    minObserveSec:2.0
+                       timeoutSec:65.0
+                       startBlock:^{
+                           [weakSelf startWateringSelectedFriendsWithReason:@"启动自动浇水"];
+                       }];
+    [self afEnqueueCycleStepsWithRush:NO];
+}
+
+- (void)enqueueScheduledWatering {
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [self enqueueScheduledWatering];
+        });
+        return;
+    }
+    if (!self.enableGlobalAutomation || !self.enableAutoWater) return;
+    __weak typeof(self) weakSelf = self;
+    [self enqueueSerialTaskWithId:@"scheduled_water"
+                             name:@"定时自动浇水"
+                      isBusyBlock:^BOOL {
+                          return waterRunning;
+                      }
+                    minObserveSec:2.0
+                       timeoutSec:65.0
+                       startBlock:^{
+                           [weakSelf startWateringSelectedFriendsWithReason:@"定时自动浇水"];
+                       }];
+}
 
 @end

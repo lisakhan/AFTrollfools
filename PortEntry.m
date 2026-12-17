@@ -2426,7 +2426,7 @@ static void portLayoutTableHeaderTip(UITableView *tableView) {
     badgeIcon.translatesAutoresizingMaskIntoConstraints = NO;
 
     UILabel *verTitle = [[UILabel alloc] init];
-    verTitle.text = @"AntForestPort v3.3.2";
+    verTitle.text = @"AntForestPort v3.3.3";
     verTitle.font = [UIFont systemFontOfSize:18 weight:UIFontWeightBold];
     verTitle.textColor = [UIColor colorWithRed:0.07 green:0.31 blue:0.18 alpha:1.0];
     verTitle.translatesAutoresizingMaskIntoConstraints = NO;
@@ -2457,31 +2457,27 @@ static void portLayoutTableHeaderTip(UITableView *tableView) {
 
     NSArray<NSDictionary *> *sections = @[
         @{
-            @"title": @"新增功能",
+            @"title": @"核心总控与步数模拟联动",
             @"icon": @"star.fill",
             @"items": @[
-                @"【金豆夺宝联动抽抽乐】零消耗自动签到、求签、收浮豆与金豆苗、做支金豆任务、金猫矿工挖矿与砸蛋，自动联动领取芭芭农场抽抽乐攒豆档位与抽奖（绝不消耗肥料换豆）。",
-                @"【收取节奏三档可调】支持「安全 / 均衡 / 极速」实时切换：安全档慢速模拟真人更防限制（推荐），均衡档更省时，极速档全速抢收（易触发封控，自担风险）。",
-                @"【风控保护冷却与手动解除】蚂蚁森林与蚂蚁庄园独立防风控冷却，偶发繁忙自动缓冲重试、连续异常触发冷却，设置页可实时查看并一键手动解除、立即恢复运行。",
-                @"【神奇物种 V2 刮刮卡】兼容旧版与已灰度 V2 新版，自动扫描图鉴及新抽/道具/交换卡片中的全部待刮卡并逐张刮开领能量，自动计入今日能量统计。"
+                @"【全局自动化总开关（含步数模拟）】新增默认关闭的全局总开关，统一控制全部自动任务与步数模拟；总开关关闭时自动停止所有排队/定时任务并全局关闭步数模拟、立即恢复真实步数（保留各子开关与区间配置）。",
+                @"【运行时 H5 探针抓包（严格互斥）】无需重新编译，仅在自动化总开关关闭时可启用按需 H5/DTRPC 抓包，开启总开关时自动关闭探针防止脚本请求污染抓包数据。",
+                @"【好友浇水球独立开关】新增「收取好友浇水能量」独立开关（默认关闭），与常规自动收取好友成熟能量彻底分离。"
             ]
         },
         @{
-            @"title": @"后台调度与防风控优化",
+            @"title": @"多账号隔离与单轨串行调度",
             @"icon": @"checkmark.shield.fill",
             @"items": @[
-                @"【三级智能调度】每日活跃期首轮完整跑完 12 个模块，随后自动静默查漏补缺；封板后常规 10 分钟循环不再重复全扫，仅午后/晚间低频静默侦察新刷出的限时任务（无新任务零日志，有新任务立即补做）。",
-                @"【神奇海洋持续监控】独立拆出持续运行，全天按节奏清理自己海域新刷垃圾、自动收取成熟海洋能量球与惊喜拼图，未满 20 位上限前错峰帮好友清理。",
-                @"【蚂蚁庄园防风控降频】新增庄园独立防风控保护、小鸡满盆进食智能休眠（倒计时 > 12 分钟自动休眠零发包）、凌晨低谷降频与雇佣小鸡随机错峰。"
+                @"【多账号配置与数据隔离】所有开关、名单、步数模拟配置、统计与日志按支付宝 UID 独立存储，切号即时重置运行态并作废旧延迟任务，老版本升级自动完成安全迁移。",
+                @"【严格单轨串行调度器】统一协调森林收取、浇水与全部日常子模块按单轨顺序执行，支持 3～60 秒自定义任务排队等待间隔，与三级智能后台调度、独立风控冷却无缝协同。"
             ]
         },
         @{
-            @"title": @"任务覆盖与稳定性修复",
+            @"title": @"继承 v3.3.2 全部核心能力",
             @"icon": @"wrench.and.screwdriver.fill",
             @"items": @[
-                @"【芭芭农场真后台优化】修复长时间挂真后台农场任务不执行及跨场景回包串流问题，补全隐藏福利体检、丰收礼包、砸金蛋、抽抽乐与更多浏览/小游戏任务。",
-                @"【领奖励与保护地修复】修复“去淘宝看科普视频”“逛出行大促领权益”“逛一逛点淘得红包”“去UC芭芭农场施肥”及新版保护地“去快手看蚂蚁森林”不执行问题。",
-                @"【防闪退与日志优化】修复后台串行调度偶发内存闪退，统一各子模块任务进度日志格式，消除神奇物种页面 Bridge 重复刷屏。"
+                @"【全链路自动任务】完整保留金豆夺宝联动抽抽乐、收取节奏三档（安全/均衡/极速）、森林与庄园独立风控冷却及手动解除、神奇物种 V2 刮刮卡、神奇海洋持续监控与芭芭农场真后台优化。"
             ]
         }
     ];
@@ -3319,9 +3315,9 @@ static void portLayoutTableHeaderTip(UITableView *tableView) {
     [self.view addSubview:grabber];
     UIButton *versionButton = [UIButton buttonWithType:UIButtonTypeSystem];
 #if ENABLE_RAIN_CANVAS_PROBE
-    [versionButton setTitle:@"当前版本：v3.3.2 能量雨画布探针版 · 更新日志 ›" forState:UIControlStateNormal];
+    [versionButton setTitle:@"当前版本：v3.3.3 能量雨画布探针版 · 更新日志 ›" forState:UIControlStateNormal];
 #else
-    [versionButton setTitle:@"当前版本：v3.3.2 正式版 · 更新日志 ›" forState:UIControlStateNormal];
+    [versionButton setTitle:@"当前版本：v3.3.3 正式版 · 更新日志 ›" forState:UIControlStateNormal];
 #endif
     versionButton.titleLabel.font = [UIFont systemFontOfSize:11 weight:UIFontWeightRegular];
     [versionButton setTitleColor:[UIColor systemGray2Color] forState:UIControlStateNormal];
@@ -3704,7 +3700,7 @@ static void portLayoutTableHeaderTip(UITableView *tableView) {
     NSString *stepDesc = AFStepSimulator.shared.effectivelyEnabled
         ? @"开"
         : (AFStepSimulator.shared.enabled ? @"开（总开关关闭已暂停）" : @"关");
-    NSString *header = [NSString stringWithFormat:@"AntForestPort-Ocean 收取日志（v3.3.2）\n导出时间：%@\n当前账号：%@，自动化总开关=%@，任务排队间隔=%ld 秒，H5探针抓包=%@\n配置：自动收取=%@，收取自己=%@，收取好友浇水球=%@，收取节奏=%@，自动能量雨=%@，赚能量（打地鼠玩法）=%@，神奇海洋清理=%@，神奇海洋任务=%@，领奖励与森林寻宝=%@，AI摸鱼=%@，神奇物种任务=%@，芭芭农场做任务集肥料=%@，金豆夺宝=%@，蚂蚁庄园=%@，庄园雇佣小鸡=%@，新版保护地（大富翁）=%@，光盘与绿色打卡=%@，自动复活好友过期能量=%@，后台循环=%@，循环间隔=%ld 秒，定时收取=%@，打开蚂蚁森林自动浇水=%@，定时自动浇水=%@（%ld g，%lu 位好友），步数模拟=%@\n统计：今日=%ld g，累计=%ld g，日志条目=%lu\n\n",
+    NSString *header = [NSString stringWithFormat:@"AntForestPort-Ocean 收取日志（v3.3.3）\n导出时间：%@\n当前账号：%@，自动化总开关=%@，任务排队间隔=%ld 秒，H5探针抓包=%@\n配置：自动收取=%@，收取自己=%@，收取好友浇水球=%@，收取节奏=%@，自动能量雨=%@，赚能量（打地鼠玩法）=%@，神奇海洋清理=%@，神奇海洋任务=%@，领奖励与森林寻宝=%@，AI摸鱼=%@，神奇物种任务=%@，芭芭农场做任务集肥料=%@，金豆夺宝=%@，蚂蚁庄园=%@，庄园雇佣小鸡=%@，新版保护地（大富翁）=%@，光盘与绿色打卡=%@，自动复活好友过期能量=%@，后台循环=%@，循环间隔=%ld 秒，定时收取=%@，打开蚂蚁森林自动浇水=%@，定时自动浇水=%@（%ld g，%lu 位好友），步数模拟=%@\n统计：今日=%ld g，累计=%ld g，日志条目=%lu\n\n",
                       getCurrentDateTimeString(), [manager maskedActiveUserDisplay], manager.enableGlobalAutomation ? @"开" : @"关", (long)manager.taskIntervalSeconds, [manager isProbeActive] ? @"开" : @"关", manager.enableAutoCollect ? @"开" : @"关", manager.enableSelfCollect ? @"开" : @"关", manager.enableCollectWateringBubbles ? @"开" : @"关", (manager.collectSpeedMode == 2 ? @"极速" : (manager.collectSpeedMode == 1 ? @"均衡" : @"安全")), manager.enableAutoRain ? @"开" : @"关", manager.enableAutoEarn ? @"开" : @"关", manager.enableCleanOcean ? @"开" : @"关", manager.enableAutoOceanTasks ? @"开" : @"关", rewardDesc, manager.enableAutoAIFish ? @"开" : @"关", manager.enableAutoDodoTasks ? @"开" : @"关", manager.enableAutoFarmTasks ? @"开" : @"关", manager.enableAutoGoldenBean ? @"开" : @"关", manager.enableAutoManor ? @"开" : @"关", manager.enableManorHire ? @"开" : @"关", manager.enableAutoPatrolNew ? @"开" : @"关", manager.enableAutoEcoLife ? @"开" : @"关", manager.enableAutoRevive ? @"开" : @"关", manager.enableBackgroundLoop ? @"开" : @"关", (long)manager.collectInterval, manager.enableScheduledCollect ? @"开" : @"关", manager.enableWaterOnLaunch ? @"开" : @"关", manager.enableAutoWater ? @"开" : @"关", (long)manager.waterGrams, (unsigned long)manager.waterFriendIds.count, stepDesc, (long)manager.todayCollectedEnergy, (long)manager.totalCollectedEnergy, (unsigned long)records.count];
     NSMutableString *fullOutput = [NSMutableString stringWithString:header];
     if (records.count) {

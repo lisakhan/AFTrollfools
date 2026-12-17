@@ -42,7 +42,7 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, strong, nullable) NSTimer *scheduledCollectTimer;
 @property (nonatomic, strong, nullable) NSTimer *scheduledWaterTimer;
 
-@property (assign, nonatomic) BOOL enableGlobalAutomation; // 全局自动化总开关（默认关闭，控制所有自动任务）
+@property (assign, nonatomic) BOOL enableGlobalAutomation; // 全局自动化总开关（默认关闭，控制所有自动任务与步数模拟）
 @property (assign, nonatomic) BOOL enableProbeLogging; // H5 探针抓包独立开关（仅当总开关关闭时允许启用）
 @property (assign, nonatomic) NSTimeInterval taskIntervalSeconds; // 顺序排队任务间的等待间隔（秒，3~60，默认8）
 @property (nonatomic, copy, readonly, nullable) NSString *activeProfileUserId; // 当前生效的账号隔离命名空间 UID

@@ -4,6 +4,7 @@ set -eu
 root_dir="$(cd "$(dirname "$0")/.." && pwd)"
 header_file="$root_dir/antforest/AntForestManager.h"
 source_file="$root_dir/antforest/AntForestManager.m"
+step_header="$root_dir/antforest/StepSimulator.h"
 step_file="$root_dir/antforest/StepSimulator.m"
 entry_file="$root_dir/PortEntry.m"
 
@@ -69,9 +70,23 @@ grep -Fq 'AntForestTaskIntervalPanel' "$entry_file"
 grep -Fq 'slider.minimumValue = 3; slider.maximumValue = 60;' "$entry_file"
 grep -Fq '间隔 %lds' "$entry_file"
 
-echo "[5/6] Checking Step Simulator Independence & Per-User Reload..."
-if grep -Fq 'enableGlobalAutomation' "$step_file"; then
-    echo "FAIL: StepSimulator.m must stay behaviorally independent of enableGlobalAutomation"
+echo "[5/6] Checking Step Simulator Global Master Switch Gating & Per-User Reload..."
+grep -Fq 'effectivelyEnabled' "$step_header"
+grep -Fq 'syncWithGlobalAutomationState' "$step_header"
+grep -Fq 'return self.enabled && [AntForestManager sharedInstance].enableGlobalAutomation;' "$step_file"
+grep -Fq 'if (!simulator.effectivelyEnabled) return realStep;' "$step_file"
+grep -Fq 'if (!simulator.effectivelyEnabled || ![realValue respondsToSelector:@selector(integerValue)]) return realValue;' "$step_file"
+grep -Fq 'if (!simulator.effectivelyEnabled || ![realQuantity respondsToSelector:@selector(doubleValueForUnit:)]) return realQuantity;' "$step_file"
+grep -Fq 'if (!self.effectivelyEnabled || self.minStep < 1' "$step_file"
+grep -Fq 'if (!self.effectivelyEnabled) return;' "$step_file"
+if grep -Fq 'if (!self.enabled)' "$step_file" || grep -Fq 'if (!simulator.enabled' "$step_file" || grep -Fq 'simulator.enabled ?' "$step_file"; then
+    echo "FAIL: StepSimulator.m must gate runtime hooks and reporting on effectivelyEnabled (enableGlobalAutomation)"
+    exit 1
+fi
+grep -Fq '[[AFStepSimulator shared] syncWithGlobalAutomationState];' "$source_file"
+grep -Fq '已关闭 · 全部自动化静默（含步数模拟）' "$entry_file"
+if grep -Fq '步数模拟独立' "$entry_file"; then
+    echo "FAIL: PortEntry.m still describes step simulator as independent of global switch"
     exit 1
 fi
 grep -Fq 'switchToUserId:' "$step_file"

@@ -1140,6 +1140,7 @@ static void installEarnEnergyCollector(id controller) {
 
 @interface AntForestStepSimulatorPanel : UIViewController
 @property (nonatomic, strong) UISwitch *enabledSwitch;
+@property (nonatomic, strong) UILabel *enabledDetailLabel;
 @property (nonatomic, strong) UITextField *minField;
 @property (nonatomic, strong) UITextField *maxField;
 @property (nonatomic, strong) UISegmentedControl *modeControl;
@@ -1150,6 +1151,7 @@ static void installEarnEnergyCollector(id controller) {
 @end
 
 @interface AntForestSettingsPanel : UIViewController
+@property (nonatomic, strong) UIButton *stepSimulatorButton;
 @property (nonatomic, strong) UIButton *rewardButton;
 @property (nonatomic, strong) UIButton *rainGrantButton;
 @property (nonatomic, strong) UIButton *manorHireButton;
@@ -2265,7 +2267,8 @@ static void portLayoutTableHeaderTip(UITableView *tableView) {
     
     UIView *card = [[UIView alloc] init]; card.backgroundColor = UIColor.systemBackgroundColor; card.layer.cornerRadius = 16; card.translatesAutoresizingMaskIntoConstraints = NO;
     UILabel *enabledTitle = [[UILabel alloc] init]; enabledTitle.text = @"启用步数模拟"; enabledTitle.font = [UIFont systemFontOfSize:16 weight:UIFontWeightSemibold]; enabledTitle.translatesAutoresizingMaskIntoConstraints = NO;
-    UILabel *enabledDetail = [[UILabel alloc] init]; enabledDetail.text = @"关闭后立即恢复支付宝读取到的真实步数"; enabledDetail.font = [UIFont systemFontOfSize:12]; enabledDetail.textColor = UIColor.secondaryLabelColor; enabledDetail.translatesAutoresizingMaskIntoConstraints = NO;
+    UILabel *enabledDetail = [[UILabel alloc] init]; enabledDetail.font = [UIFont systemFontOfSize:12]; enabledDetail.textColor = UIColor.secondaryLabelColor; enabledDetail.numberOfLines = 0; enabledDetail.translatesAutoresizingMaskIntoConstraints = NO;
+    self.enabledDetailLabel = enabledDetail;
     self.enabledSwitch = [[UISwitch alloc] init]; self.enabledSwitch.on = simulator.enabled; self.enabledSwitch.translatesAutoresizingMaskIntoConstraints = NO;
     [self.enabledSwitch addTarget:self action:@selector(toggleEnabled:) forControlEvents:UIControlEventValueChanged];
     
@@ -2306,8 +2309,8 @@ static void portLayoutTableHeaderTip(UITableView *tableView) {
     [rangeCard addSubview:self.statusLabel]; [self.view addSubview:save];
     
     [NSLayoutConstraint activateConstraints:@[
-        [card.topAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.topAnchor constant:16], [card.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor constant:16], [card.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor constant:-16], [card.heightAnchor constraintEqualToConstant:70],
-        [enabledTitle.topAnchor constraintEqualToAnchor:card.topAnchor constant:14], [enabledTitle.leadingAnchor constraintEqualToAnchor:card.leadingAnchor constant:16], [enabledDetail.topAnchor constraintEqualToAnchor:enabledTitle.bottomAnchor constant:4], [enabledDetail.leadingAnchor constraintEqualToAnchor:enabledTitle.leadingAnchor], [self.enabledSwitch.centerYAnchor constraintEqualToAnchor:card.centerYAnchor], [self.enabledSwitch.trailingAnchor constraintEqualToAnchor:card.trailingAnchor constant:-16],
+        [card.topAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.topAnchor constant:16], [card.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor constant:16], [card.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor constant:-16], [card.heightAnchor constraintGreaterThanOrEqualToConstant:70],
+        [enabledTitle.topAnchor constraintEqualToAnchor:card.topAnchor constant:14], [enabledTitle.leadingAnchor constraintEqualToAnchor:card.leadingAnchor constant:16], [enabledTitle.trailingAnchor constraintLessThanOrEqualToAnchor:self.enabledSwitch.leadingAnchor constant:-12], [enabledDetail.topAnchor constraintEqualToAnchor:enabledTitle.bottomAnchor constant:4], [enabledDetail.leadingAnchor constraintEqualToAnchor:enabledTitle.leadingAnchor], [enabledDetail.trailingAnchor constraintLessThanOrEqualToAnchor:self.enabledSwitch.leadingAnchor constant:-12], [enabledDetail.bottomAnchor constraintEqualToAnchor:card.bottomAnchor constant:-14], [self.enabledSwitch.centerYAnchor constraintEqualToAnchor:card.centerYAnchor], [self.enabledSwitch.trailingAnchor constraintEqualToAnchor:card.trailingAnchor constant:-16],
         
         [rangeCard.topAnchor constraintEqualToAnchor:card.bottomAnchor constant:12], [rangeCard.leadingAnchor constraintEqualToAnchor:card.leadingAnchor], [rangeCard.trailingAnchor constraintEqualToAnchor:card.trailingAnchor],
         [rangeTitle.topAnchor constraintEqualToAnchor:rangeCard.topAnchor constant:14], [rangeTitle.leadingAnchor constraintEqualToAnchor:rangeCard.leadingAnchor constant:16], [range.topAnchor constraintEqualToAnchor:rangeTitle.bottomAnchor constant:10], [range.leadingAnchor constraintEqualToAnchor:rangeCard.leadingAnchor constant:16],
@@ -2325,6 +2328,7 @@ static void portLayoutTableHeaderTip(UITableView *tableView) {
         [save.topAnchor constraintEqualToAnchor:rangeCard.bottomAnchor constant:24], [save.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor constant:20], [save.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor constant:-20], [save.heightAnchor constraintEqualToConstant:48],
     ]];
     [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(onAccountSwitched) name:@"AntForestAccountSwitched" object:nil];
+    [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(refreshStatus) name:@"AntForestGlobalStateChanged" object:nil];
 }
 
 - (void)dealloc { [[NSNotificationCenter defaultCenter] removeObserver:self]; }
@@ -2341,7 +2345,24 @@ static void portLayoutTableHeaderTip(UITableView *tableView) {
     UITextField *field = [[UITextField alloc] init]; field.text = text; field.placeholder = placeholder; field.keyboardType = UIKeyboardTypeNumberPad; field.textAlignment = NSTextAlignmentCenter; field.borderStyle = UITextBorderStyleRoundedRect; field.font = [UIFont monospacedDigitSystemFontOfSize:16 weight:UIFontWeightMedium]; field.translatesAutoresizingMaskIntoConstraints = NO; return field;
 }
 
-- (void)refreshStatus { self.statusLabel.text = [NSString stringWithFormat:@"Hook 状态：%@", AFStepSimulator.shared.hookStatusText]; }
+- (void)refreshStatus {
+    AFStepSimulator *simulator = AFStepSimulator.shared;
+    BOOL globalOn = AntForestManager.sharedInstance.enableGlobalAutomation;
+    if (!globalOn) {
+        self.enabledDetailLabel.text = simulator.enabled
+            ? @"自动化总开关已关闭，步数模拟当前全局关闭并恢复真实步数"
+            : @"受自动化总开关统一控制；关闭后立即恢复支付宝读取到的真实步数";
+        self.enabledDetailLabel.textColor = simulator.enabled ? UIColor.systemOrangeColor : UIColor.secondaryLabelColor;
+        self.statusLabel.text = [NSString stringWithFormat:@"当前状态：已关闭（自动化总开关关闭，步数模拟全局关闭）\nHook 状态：%@", simulator.hookStatusText];
+    } else {
+        self.enabledDetailLabel.text = @"受自动化总开关统一控制；关闭后立即恢复支付宝读取到的真实步数";
+        self.enabledDetailLabel.textColor = UIColor.secondaryLabelColor;
+        NSString *stateText = simulator.enabled
+            ? [NSString stringWithFormat:@"生效中（%ld ~ %ld 步）", (long)simulator.minStep, (long)simulator.maxStep]
+            : @"未开启（读取真实步数）";
+        self.statusLabel.text = [NSString stringWithFormat:@"当前状态：%@\nHook 状态：%@", stateText, simulator.hookStatusText];
+    }
+}
 - (void)close { [self.navigationController popViewControllerAnimated:YES]; }
 - (void)toggleEnabled:(UISwitch *)sender {
     AFStepSimulator *simulator = AFStepSimulator.shared;
@@ -2360,7 +2381,12 @@ static void portLayoutTableHeaderTip(UITableView *tableView) {
     AFStepSimulator *simulator = AFStepSimulator.shared;
     [simulator updateEnabled:simulator.enabled minStep:minStep maxStep:maxStep mode:(AFStepSimulatorMode)self.modeControl.selectedSegmentIndex];
     [self refreshStatus];
-    UIAlertController *okAlert = [UIAlertController alertControllerWithTitle:@"保存成功" message:@"步数模拟配置已生效" preferredStyle:UIAlertControllerStyleAlert];
+    NSString *okMsg = simulator.effectivelyEnabled
+        ? @"步数模拟配置已生效"
+        : (simulator.enabled
+            ? @"步数模拟配置已保存；当前自动化总开关已关闭，开启总开关后生效"
+            : @"步数模拟配置已保存（当前未启用）");
+    UIAlertController *okAlert = [UIAlertController alertControllerWithTitle:@"保存成功" message:okMsg preferredStyle:UIAlertControllerStyleAlert];
     [okAlert addAction:[UIAlertAction actionWithTitle:@"好的" style:UIAlertActionStyleDefault handler:nil]];
     [self presentViewController:okAlert animated:YES completion:nil];
 }
@@ -2659,7 +2685,9 @@ static void portLayoutTableHeaderTip(UITableView *tableView) {
     [self updateRiskCooldownButtonAppearance];
     
     UIButton *schedule = [self settingsButtonWithTitle:@"定时收取设置" detail:@"管理每日固定收取时刻" icon:@"calendar" action:@selector(showSchedule)];
-    UIButton *step = [self settingsButtonWithTitle:@"步数模拟设置" detail:@"独立配置支付宝可见步数" icon:@"figure.walk" action:@selector(showStepSimulator)];
+    UIButton *step = [self settingsButtonWithTitle:@"步数模拟设置" detail:@"受自动化总开关统一控制，配置支付宝可见步数" icon:@"figure.walk" action:@selector(showStepSimulator)];
+    self.stepSimulatorButton = step;
+    [self updateStepSimulatorButtonDetail];
     UIButton *water = [self settingsButtonWithTitle:@"好友浇水设置" detail:@"选择好友、克数与定时任务" icon:@"drop.fill" action:@selector(showWater)];
     UIButton *collectWatering = [self settingsButtonWithTitle:@"收取好友浇水能量" detail:@"单独收取好友浇水赠送的能量球（默认关闭，与自动窃取好友能量分开）" icon:@"drop" action:nil];
     UISwitch *collectWateringSwitch = [[UISwitch alloc] init]; collectWateringSwitch.on = AntForestManager.sharedInstance.enableCollectWateringBubbles; collectWateringSwitch.translatesAutoresizingMaskIntoConstraints = NO; [collectWateringSwitch addTarget:self action:@selector(toggleCollectWateringBubbles:) forControlEvents:UIControlEventValueChanged]; [collectWatering addSubview:collectWateringSwitch]; self.collectWateringSwitch = collectWateringSwitch;
@@ -2758,6 +2786,7 @@ static void portLayoutTableHeaderTip(UITableView *tableView) {
         [ecoLifeSwitch.trailingAnchor constraintEqualToAnchor:ecoLife.trailingAnchor constant:-18], [ecoLifeSwitch.centerYAnchor constraintEqualToAnchor:ecoLife.centerYAnchor],
     ]];
     [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(syncSettingsControls) name:@"AntForestAccountSwitched" object:nil];
+    [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(syncSettingsControls) name:@"AntForestGlobalStateChanged" object:nil];
 }
 
 - (void)dealloc { [[NSNotificationCenter defaultCenter] removeObserver:self]; }
@@ -2790,6 +2819,7 @@ static void portLayoutTableHeaderTip(UITableView *tableView) {
     self.manorTasksSwitch.on = m.enableAutoManor;
     self.patrolNewSwitch.on = m.enableAutoPatrolNew;
     self.ecoLifeSwitch.on = m.enableAutoEcoLife;
+    [self updateStepSimulatorButtonDetail];
     [self updateRewardButtonDetail];
     if (self.rainGrantButton) {
         UILabel *detailLabel = (UILabel *)[self.rainGrantButton viewWithTag:1002];
@@ -2836,6 +2866,7 @@ static void portLayoutTableHeaderTip(UITableView *tableView) {
 - (void)viewWillAppear:(BOOL)animated {
     [super viewWillAppear:animated];
     [self updateRiskCooldownButtonAppearance];
+    [self updateStepSimulatorButtonDetail];
     if (self.rainGrantButton) {
         UILabel *detailLabel = (UILabel *)[self.rainGrantButton viewWithTag:1002];
         if (detailLabel) {
@@ -2861,6 +2892,22 @@ static void portLayoutTableHeaderTip(UITableView *tableView) {
 - (void)showWater { [self.navigationController pushViewController:[[AntForestWaterPanel alloc] init] animated:YES]; }
 - (void)showRainGrant { [self.navigationController pushViewController:[[AntForestRainGrantPanel alloc] init] animated:YES]; }
 - (void)showManorHire { [self.navigationController pushViewController:[[AntForestManorHirePanel alloc] init] animated:YES]; }
+- (void)updateStepSimulatorButtonDetail {
+    if (!self.stepSimulatorButton) return;
+    UILabel *detailLabel = (UILabel *)[self.stepSimulatorButton viewWithTag:1002];
+    if (!detailLabel) return;
+    BOOL globalOn = AntForestManager.sharedInstance.enableGlobalAutomation;
+    AFStepSimulator *sim = AFStepSimulator.shared;
+    if (!globalOn) {
+        detailLabel.text = sim.enabled
+            ? [NSString stringWithFormat:@"总开关已关（步数模拟全局关闭）；已配 %ld~%ld 步，开总开关后生效", (long)sim.minStep, (long)sim.maxStep]
+            : @"受自动化总开关统一控制；配置支付宝可见步数范围与随机方式";
+    } else {
+        detailLabel.text = sim.enabled
+            ? [NSString stringWithFormat:@"已开启（%ld~%ld 步）；受自动化总开关统一控制", (long)sim.minStep, (long)sim.maxStep]
+            : @"已关闭；开启后受自动化总开关统一控制";
+    }
+}
 - (void)updateRewardButtonDetail {
     if (!self.rewardButton) return;
     UILabel *detailLabel = (UILabel *)[self.rewardButton viewWithTag:1002];
@@ -3408,7 +3455,7 @@ static void portLayoutTableHeaderTip(UITableView *tableView) {
         }
         self.probeDetailLabel.text = @"请先关闭自动化总开关后再启用探针";
     } else {
-        self.globalDetailLabel.text = @"已关闭 · 全部自动化静默（步数模拟独立）";
+        self.globalDetailLabel.text = @"已关闭 · 全部自动化静默（含步数模拟）";
         self.globalDetailLabel.textColor = UIColor.secondaryLabelColor;
         self.probeDetailLabel.text = probeOn ? @"抓包中 · 仅捕获手动 H5 参数与结果" : @"仅总开关关闭时可启用 · 抓包手动 H5 调用";
     }
@@ -3654,8 +3701,11 @@ static void portLayoutTableHeaderTip(UITableView *tableView) {
     }];
     NSArray *records = [logs filteredArrayUsingPredicate:predicate];
     NSString *rewardDesc = manager.enableAutoRewardTasks ? [NSString stringWithFormat:@"开（每日 %@）", manager.rewardTaskStartTime ?: @"07:00"] : @"关";
+    NSString *stepDesc = AFStepSimulator.shared.effectivelyEnabled
+        ? @"开"
+        : (AFStepSimulator.shared.enabled ? @"开（总开关关闭已暂停）" : @"关");
     NSString *header = [NSString stringWithFormat:@"AntForestPort-Ocean 收取日志（v3.3.2）\n导出时间：%@\n当前账号：%@，自动化总开关=%@，任务排队间隔=%ld 秒，H5探针抓包=%@\n配置：自动收取=%@，收取自己=%@，收取好友浇水球=%@，收取节奏=%@，自动能量雨=%@，赚能量（打地鼠玩法）=%@，神奇海洋清理=%@，神奇海洋任务=%@，领奖励与森林寻宝=%@，AI摸鱼=%@，神奇物种任务=%@，芭芭农场做任务集肥料=%@，金豆夺宝=%@，蚂蚁庄园=%@，庄园雇佣小鸡=%@，新版保护地（大富翁）=%@，光盘与绿色打卡=%@，自动复活好友过期能量=%@，后台循环=%@，循环间隔=%ld 秒，定时收取=%@，打开蚂蚁森林自动浇水=%@，定时自动浇水=%@（%ld g，%lu 位好友），步数模拟=%@\n统计：今日=%ld g，累计=%ld g，日志条目=%lu\n\n",
-                      getCurrentDateTimeString(), [manager maskedActiveUserDisplay], manager.enableGlobalAutomation ? @"开" : @"关", (long)manager.taskIntervalSeconds, [manager isProbeActive] ? @"开" : @"关", manager.enableAutoCollect ? @"开" : @"关", manager.enableSelfCollect ? @"开" : @"关", manager.enableCollectWateringBubbles ? @"开" : @"关", (manager.collectSpeedMode == 2 ? @"极速" : (manager.collectSpeedMode == 1 ? @"均衡" : @"安全")), manager.enableAutoRain ? @"开" : @"关", manager.enableAutoEarn ? @"开" : @"关", manager.enableCleanOcean ? @"开" : @"关", manager.enableAutoOceanTasks ? @"开" : @"关", rewardDesc, manager.enableAutoAIFish ? @"开" : @"关", manager.enableAutoDodoTasks ? @"开" : @"关", manager.enableAutoFarmTasks ? @"开" : @"关", manager.enableAutoGoldenBean ? @"开" : @"关", manager.enableAutoManor ? @"开" : @"关", manager.enableManorHire ? @"开" : @"关", manager.enableAutoPatrolNew ? @"开" : @"关", manager.enableAutoEcoLife ? @"开" : @"关", manager.enableAutoRevive ? @"开" : @"关", manager.enableBackgroundLoop ? @"开" : @"关", (long)manager.collectInterval, manager.enableScheduledCollect ? @"开" : @"关", manager.enableWaterOnLaunch ? @"开" : @"关", manager.enableAutoWater ? @"开" : @"关", (long)manager.waterGrams, (unsigned long)manager.waterFriendIds.count, AFStepSimulator.shared.enabled ? @"开" : @"关", (long)manager.todayCollectedEnergy, (long)manager.totalCollectedEnergy, (unsigned long)records.count];
+                      getCurrentDateTimeString(), [manager maskedActiveUserDisplay], manager.enableGlobalAutomation ? @"开" : @"关", (long)manager.taskIntervalSeconds, [manager isProbeActive] ? @"开" : @"关", manager.enableAutoCollect ? @"开" : @"关", manager.enableSelfCollect ? @"开" : @"关", manager.enableCollectWateringBubbles ? @"开" : @"关", (manager.collectSpeedMode == 2 ? @"极速" : (manager.collectSpeedMode == 1 ? @"均衡" : @"安全")), manager.enableAutoRain ? @"开" : @"关", manager.enableAutoEarn ? @"开" : @"关", manager.enableCleanOcean ? @"开" : @"关", manager.enableAutoOceanTasks ? @"开" : @"关", rewardDesc, manager.enableAutoAIFish ? @"开" : @"关", manager.enableAutoDodoTasks ? @"开" : @"关", manager.enableAutoFarmTasks ? @"开" : @"关", manager.enableAutoGoldenBean ? @"开" : @"关", manager.enableAutoManor ? @"开" : @"关", manager.enableManorHire ? @"开" : @"关", manager.enableAutoPatrolNew ? @"开" : @"关", manager.enableAutoEcoLife ? @"开" : @"关", manager.enableAutoRevive ? @"开" : @"关", manager.enableBackgroundLoop ? @"开" : @"关", (long)manager.collectInterval, manager.enableScheduledCollect ? @"开" : @"关", manager.enableWaterOnLaunch ? @"开" : @"关", manager.enableAutoWater ? @"开" : @"关", (long)manager.waterGrams, (unsigned long)manager.waterFriendIds.count, stepDesc, (long)manager.todayCollectedEnergy, (long)manager.totalCollectedEnergy, (unsigned long)records.count];
     NSMutableString *fullOutput = [NSMutableString stringWithString:header];
     if (records.count) {
         [fullOutput appendString:[records componentsJoinedByString:@"\n\n"]];

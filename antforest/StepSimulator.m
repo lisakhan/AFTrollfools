@@ -28,25 +28,27 @@ static NSInteger AFStepSimulatorValue(NSInteger realStep) {
 
 static NSInteger stepSimulatorAPStepInfoNumberOfSteps(id self, SEL _cmd) {
     NSInteger realStep = originalAPStepInfoNumberOfSteps ? originalAPStepInfoNumberOfSteps(self, _cmd) : 0;
+    AFStepSimulator *simulator = AFStepSimulator.shared;
+    if (!simulator.effectivelyEnabled) return realStep;
     NSInteger simulated = AFStepSimulatorValue(realStep);
-    [[AFStepSimulator shared] reportReadFrom:@"APStepInfo.numberOfSteps" realStep:realStep simulatedStep:simulated];
+    [simulator reportReadFrom:@"APStepInfo.numberOfSteps" realStep:realStep simulatedStep:simulated];
     return simulated;
 }
 
 static id stepSimulatorCMPedometerDataNumberOfSteps(id self, SEL _cmd) {
     id realValue = originalCMPedometerDataNumberOfSteps ? originalCMPedometerDataNumberOfSteps(self, _cmd) : nil;
-    if (![realValue respondsToSelector:@selector(integerValue)]) return realValue;
     AFStepSimulator *simulator = AFStepSimulator.shared;
+    if (!simulator.effectivelyEnabled || ![realValue respondsToSelector:@selector(integerValue)]) return realValue;
     NSInteger realStep = [realValue integerValue];
     NSInteger simulated = AFStepSimulatorValue(realStep);
     [simulator reportReadFrom:@"CMPedometerData.numberOfSteps" realStep:realStep simulatedStep:simulated];
-    return simulator.enabled ? @(simulated) : realValue;
+    return simulator.effectivelyEnabled ? @(simulated) : realValue;
 }
 
 static id stepSimulatorHKStatisticsSumQuantity(id self, SEL _cmd) {
     id realQuantity = originalHKStatisticsSumQuantity ? originalHKStatisticsSumQuantity(self, _cmd) : nil;
     AFStepSimulator *simulator = AFStepSimulator.shared;
-    if (!simulator.enabled || ![realQuantity respondsToSelector:@selector(doubleValueForUnit:)]) return realQuantity;
+    if (!simulator.effectivelyEnabled || ![realQuantity respondsToSelector:@selector(doubleValueForUnit:)]) return realQuantity;
     Class unitClass = NSClassFromString(@"HKUnit");
     Class quantityClass = NSClassFromString(@"HKQuantity");
     SEL countUnit = NSSelectorFromString(@"countUnit");
@@ -109,6 +111,23 @@ static id stepSimulatorHKStatisticsSumQuantity(id self, SEL _cmd) {
     }
 }
 
+- (BOOL)isEffectivelyEnabled {
+    return self.enabled && [AntForestManager sharedInstance].enableGlobalAutomation;
+}
+
+- (void)syncWithGlobalAutomationState {
+    @synchronized (self) {
+        self.recentRandomStep = 0;
+        self.recentRandomStepTime = 0;
+        [self.reportedAPIs removeAllObjects];
+    }
+    BOOL globalEnabled = [AntForestManager sharedInstance].enableGlobalAutomation;
+    NSLog(@"[AntForestStepSim] global=%d sub=%d effective=%d", globalEnabled, self.enabled, self.effectivelyEnabled);
+    if (self.effectivelyEnabled) {
+        [self installAvailableHooks];
+    }
+}
+
 - (void)switchToUserId:(NSString *)userId {
     (void)userId;
     [self reloadSettings];
@@ -129,12 +148,12 @@ static id stepSimulatorHKStatisticsSumQuantity(id self, SEL _cmd) {
     [manager setUserInteger:minStep forKey:AFStepSimulatorMinKey];
     [manager setUserInteger:maxStep forKey:AFStepSimulatorMaxKey];
     [manager setUserInteger:mode forKey:AFStepSimulatorModeKey];
-    NSLog(@"[AntForestStepSim] %@ mode=%ld range=%ld-%ld", enabled ? @"enabled" : @"disabled", (long)mode, (long)minStep, (long)maxStep);
+    NSLog(@"[AntForestStepSim] %@ (global=%d effective=%d) mode=%ld range=%ld-%ld", enabled ? @"enabled" : @"disabled", manager.enableGlobalAutomation, self.effectivelyEnabled, (long)mode, (long)minStep, (long)maxStep);
     [self installAvailableHooks];
 }
 
 - (NSInteger)simulatedStepForRealStep:(NSInteger)realStep {
-    if (!self.enabled || self.minStep < 1 || self.maxStep < self.minStep || self.maxStep > 1000000) return realStep;
+    if (!self.effectivelyEnabled || self.minStep < 1 || self.maxStep < self.minStep || self.maxStep > 1000000) return realStep;
     uint32_t range = (uint32_t)(self.maxStep - self.minStep + 1);
     if (self.mode == AFStepSimulatorModeRandomOnRead) {
         @synchronized (self) {
@@ -176,7 +195,7 @@ static id stepSimulatorHKStatisticsSumQuantity(id self, SEL _cmd) {
 }
 
 - (void)reportReadFrom:(NSString *)api realStep:(NSInteger)realStep simulatedStep:(NSInteger)simulatedStep {
-    if (!self.enabled) return;
+    if (!self.effectivelyEnabled) return;
     @synchronized (self) {
         if ([self.reportedAPIs containsObject:api]) return;
         [self.reportedAPIs addObject:api];

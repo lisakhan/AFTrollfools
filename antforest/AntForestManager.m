@@ -16639,7 +16639,7 @@ static NSArray<NSString *> *afAllPerUserLegacyKeys(void) {
             @"manorHireFriendIds",
             @"collectSpeedMode",
             @"enableAutoGoldenBean",
-            // 步数模拟配置（行为独立于总开关，配置按账号隔离）
+            // 步数模拟配置（受全局自动化总开关统一控制，配置按账号隔离）
             @"afStepSimulatorEnabled",
             @"afStepSimulatorMin",
             @"afStepSimulatorMax",
@@ -17242,6 +17242,7 @@ static NSArray<NSString *> *afAllPerUserLegacyKeys(void) {
             [self recordStage:@"探针 · 开启自动化总开关时已自动关闭 H5 探针抓包（互斥保护）"];
         }
         [self syncTimersWithGlobalSwitch];
+        [[AFStepSimulator shared] syncWithGlobalAutomationState];
         [self recordStage:[NSString stringWithFormat:@"总控 · 自动化总开关已开启（单轨顺序执行，任务间隔 %lds）", (long)self.taskIntervalSeconds]];
         if (triggerScan) {
             [self probeAndRestoreBridges];
@@ -17257,7 +17258,7 @@ static NSArray<NSString *> *afAllPerUserLegacyKeys(void) {
         }
     } else {
         [self pauseAllAutomations];
-        [self recordStage:@"总控 · 自动化总开关已关闭（全部定时与排队任务已停止，子开关配置已保留）"];
+        [self recordStage:@"总控 · 自动化总开关已关闭（全部自动化任务与步数模拟已停止，子开关配置已保留）"];
     }
 
     dispatch_async(dispatch_get_main_queue(), ^{
@@ -17387,6 +17388,9 @@ static NSArray<NSString *> *afAllPerUserLegacyKeys(void) {
     [sManorHireCandidateQueue removeAllObjects];
     sManorHireProbeToken++;
     sManorActionInFlightUntil = 0;
+
+    // 全局总开关关闭或暂停时同步停用步数模拟运行态缓存
+    [[AFStepSimulator shared] syncWithGlobalAutomationState];
 }
 
 - (void)syncTimersWithGlobalSwitch {

@@ -8,6 +8,7 @@ typedef NS_ENUM(NSInteger, AFStepSimulatorMode) {
 @interface AFStepSimulator : NSObject
 
 @property (nonatomic, readonly) BOOL enabled;
+@property (nonatomic, readonly, getter=isEffectivelyEnabled) BOOL effectivelyEnabled;
 @property (nonatomic, readonly) NSInteger minStep;
 @property (nonatomic, readonly) NSInteger maxStep;
 @property (nonatomic, readonly) AFStepSimulatorMode mode;
@@ -16,6 +17,7 @@ typedef NS_ENUM(NSInteger, AFStepSimulatorMode) {
 - (void)updateEnabled:(BOOL)enabled minStep:(NSInteger)minStep maxStep:(NSInteger)maxStep mode:(AFStepSimulatorMode)mode;
 - (void)reloadSettings;
 - (void)switchToUserId:(NSString * _Nullable)userId;
+- (void)syncWithGlobalAutomationState;
 - (NSInteger)simulatedStepForRealStep:(NSInteger)realStep;
 - (void)installAvailableHooks;
 - (NSString *)hookStatusText;

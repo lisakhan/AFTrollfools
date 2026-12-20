@@ -18,7 +18,11 @@
 @property (nonatomic, copy, readwrite, nullable) NSString *currentSerialTaskName;
 @property (nonatomic, readwrite) BOOL isSerialQueueRunning;
 @property (nonatomic, readwrite) NSUInteger accountEpoch;
+- (void)queryTotalRankWithForce:(BOOL)force;
+- (void)queryRankPage:(NSInteger)startIndex;
 @end
+
+static id afUnarchiveDataSafe(NSData *data, Class primaryClass);
 
 @implementation AntForestManager
 
@@ -60,8 +64,22 @@ static NSString *waterCurrentUserId = nil;
 static NSString *waterCurrentBizNo = nil;
 static NSString *waterRunReason = nil;
 static BOOL waterFriendRefreshPending = NO;
+static NSUInteger waterRefreshSessionEpoch = 0;
+static NSMutableDictionary<NSString *, id> *waterRefreshAccumulatedRank = nil;
+static NSMutableSet<NSString *> *sPendingAccountQueryUids = nil;
+static NSTimeInterval sLastProfileQueryTime = 0;
+static NSTimeInterval sLastActiveUserDetectAt = 0;
 static BOOL waterLaunchAttempted = NO;
 static BOOL collectAfterLaunchWater = NO;
+
+static dispatch_queue_t afDefaultsPersistQueue(void) {
+    static dispatch_queue_t queue = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        queue = dispatch_queue_create("com.antforest.defaults.persist", DISPATCH_QUEUE_SERIAL);
+    });
+    return queue;
+}
 static NSMutableArray<NSString *> *reviveQueue = nil;
 static NSMutableSet<NSString *> *reviveQueuedIds = nil;
 static BOOL reviveRunning = NO;
@@ -312,6 +330,7 @@ dispatch_queue_t globalSerialQueueTest;
         }];
         
         [[NSNotificationCenter defaultCenter] addObserverForName:UIApplicationDidBecomeActiveNotification object:nil queue:[NSOperationQueue mainQueue] usingBlock:^(NSNotification * _Nonnull note) {
+            [afm syncActiveUserIfNeeded];
             [afm checkAndResetTodayEnergyIfNeeded];
             if (!afm.enableGlobalAutomation || isEnergyPriorityQuietWindow()) {
                 return;
@@ -473,7 +492,6 @@ dispatch_queue_t globalSerialQueueTest;
 
 - (void)ensureFriendProfilesLoaded {
     if (!self.jsBridge) return;
-    static NSTimeInterval sLastProfileQueryTime = 0;
     NSTimeInterval now = [[NSDate date] timeIntervalSince1970];
     if (now - sLastProfileQueryTime < 8.0) return;
     NSMutableOrderedSet<NSString *> *allUids = [NSMutableOrderedSet orderedSet];
@@ -482,7 +500,9 @@ dispatch_queue_t globalSerialQueueTest;
         for (NSString *uid in self.waterFriendIds) { if (uid.length) [allUids addObject:uid]; }
         for (NSString *uid in self.energyRainGrantFriends) { if (uid.length) [allUids addObject:uid]; }
         for (NSString *uid in self.manorHireFriendIds) { if (uid.length) [allUids addObject:uid]; }
-        for (NSString *uid in self.friendsName.allKeys) { if (uid.length) [allUids addObject:uid]; }
+        if (!self.friendsRank.count) {
+            for (NSString *uid in self.friendsName.allKeys) { if (uid.length) [allUids addObject:uid]; }
+        }
     }
     NSMutableArray<NSString *> *missing = [NSMutableArray array];
     for (NSString *uid in allUids) {
@@ -497,6 +517,13 @@ dispatch_queue_t globalSerialQueueTest;
     }
     if (!missing.count) return;
     sLastProfileQueryTime = now;
+    NSUInteger epoch = self.accountEpoch;
+    @synchronized (self) {
+        if (!sPendingAccountQueryUids) {
+            sPendingAccountQueryUids = [NSMutableSet set];
+        }
+        [sPendingAccountQueryUids addObjectsFromArray:missing];
+    }
     NSUInteger batchSize = 50;
     NSUInteger batchIdx = 0;
     for (NSUInteger i = 0; i < missing.count; i += batchSize) {
@@ -510,6 +537,7 @@ dispatch_queue_t globalSerialQueueTest;
         double delay = batchIdx * 0.35;
         batchIdx++;
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            if (self.accountEpoch != epoch || !self.jsBridge) return;
             [self queryAccount:uidsArg];
         });
     }
@@ -1301,12 +1329,219 @@ static NSTimeInterval sReviveRobFlagScanActiveAt = 0;
     else dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(kWaterTransferCooldown * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ if (waterRunning) [self waterRequestFriendHome]; });
 }
 
-- (void)refreshWaterFriends {
-    // 保留现有列表直到总能量榜回包到达，避免刷新中途清空导致好友串号或短暂空白
-    waterFriendRefreshPending = YES;
-    [self queryTotalRank];
+- (void)persistFriendCachesForCurrentUser {
+    NSDictionary *frSnap = nil;
+    NSDictionary *fnSnap = nil;
+    @synchronized(self) {
+        frSnap = [self.friendsRank copy] ?: @{};
+        fnSnap = [self.friendsName copy] ?: @{};
+    }
+    NSString *rankKey = [self userDefaultsKey:@"cachedFriendsRank"];
+    NSString *nameKey = [self userDefaultsKey:@"friendsName"];
+    dispatch_async(afDefaultsPersistQueue(), ^{
+        NSData *rankData = [NSKeyedArchiver archivedDataWithRootObject:frSnap requiringSecureCoding:NO error:nil];
+        if (rankData && rankKey.length) {
+            [[NSUserDefaults standardUserDefaults] setObject:rankData forKey:rankKey];
+        }
+        NSData *nameData = [NSKeyedArchiver archivedDataWithRootObject:fnSnap requiringSecureCoding:NO error:nil];
+        if (nameData && nameKey.length) {
+            [[NSUserDefaults standardUserDefaults] setObject:nameData forKey:nameKey];
+        }
+    });
+}
+
+- (void)handleContactsDicArray:(NSArray *)contacts {
+    if (![contacts isKindOfClass:NSArray.class] || !contacts.count) return;
+    BOOL updated = NO;
+    @synchronized(self) {
+        BOOL hasRankScope = (self.friendsRank.count > 0);
+        BOOL hasPendingScope = (sPendingAccountQueryUids.count > 0);
+        for (id obj in contacts) {
+            if (![obj isKindOfClass:NSDictionary.class]) continue;
+            NSDictionary *contact = (NSDictionary *)obj;
+            NSString *uid = [AntForestManager extractUserIdFromDictionary:contact];
+            if (!uid.length) continue;
+            BOOL allowed = YES;
+            if (hasRankScope) {
+                allowed = (self.friendsRank[uid] != nil ||
+                           [sPendingAccountQueryUids containsObject:uid] ||
+                           [self.waterFriendIds containsObject:uid] ||
+                           [self.energyRainGrantFriends containsObject:uid] ||
+                           [self.manorHireFriendIds containsObject:uid] ||
+                           [uid isEqualToString:self.myUserId]);
+            } else if (hasPendingScope) {
+                allowed = ([sPendingAccountQueryUids containsObject:uid] ||
+                           [self.waterFriendIds containsObject:uid] ||
+                           [self.energyRainGrantFriends containsObject:uid] ||
+                           [self.manorHireFriendIds containsObject:uid] ||
+                           [uid isEqualToString:self.myUserId]);
+            }
+            if (allowed) {
+                [self mergeContactInfo:contact forUserId:uid];
+                [sPendingAccountQueryUids removeObject:uid];
+                updated = YES;
+            }
+        }
+    }
+    if (updated) {
+        [self persistFriendCachesForCurrentUser];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [[NSNotificationCenter defaultCenter] postNotificationName:@"WaterFriendListUpdated" object:nil];
+        });
+    }
+}
+
+- (NSArray<NSString *> *)pruneFriendSelectionArray:(NSArray<NSString *> *)selection validSet:(NSSet<NSString *> *)validSet defaultsKey:(NSString *)defaultsKey removedCount:(NSUInteger *)removedOut {
+    if (!selection.count) return @[];
+    NSMutableArray<NSString *> *filtered = [NSMutableArray arrayWithCapacity:selection.count];
+    NSUInteger removed = 0;
+    for (NSString *uid in selection) {
+        if ([uid isKindOfClass:NSString.class] && uid.length && [validSet containsObject:uid] && ![uid isEqualToString:self.myUserId]) {
+            if (![filtered containsObject:uid]) [filtered addObject:uid];
+        } else {
+            removed++;
+        }
+    }
+    if (removedOut) *removedOut = removed;
+    if (removed > 0) {
+        [self setUserObject:filtered forKey:defaultsKey];
+    }
+    return filtered;
+}
+
+- (void)applyTotalRankPage:(NSArray *)rankings resData:(nullable NSDictionary *)resData {
+    if (![rankings isKindOfClass:NSArray.class] || !rankings.count) return;
+    NSMutableDictionary *pageRank = [NSMutableDictionary dictionaryWithCapacity:rankings.count];
+    for (id obj in rankings) {
+        if (![obj isKindOfClass:NSDictionary.class]) continue;
+        NSDictionary *ranking = (NSDictionary *)obj;
+        NSString *uid = [AntForestManager extractUserIdFromDictionary:ranking];
+        if (!uid.length) continue;
+        pageRank[uid] = ranking[@"rank"] ?: @0;
+        [self mergeContactInfo:ranking forUserId:uid];
+    }
+    if (!pageRank.count) return;
+
+    BOOL isAuthoritativeRefresh = (waterFriendRefreshPending && waterRefreshSessionEpoch == self.accountEpoch);
+    if (isAuthoritativeRefresh) {
+        BOOL isFirstPage = (waterRefreshAccumulatedRank == nil || waterRefreshAccumulatedRank.count == 0);
+        if (!waterRefreshAccumulatedRank) {
+            waterRefreshAccumulatedRank = [NSMutableDictionary dictionary];
+        }
+        [waterRefreshAccumulatedRank addEntriesFromDictionary:pageRank];
+
+        BOOL hasMore = [resData[@"hasMore"] boolValue] || [resData[@"hasNext"] boolValue];
+        NSInteger startIdx = [resData[@"startIndex"] integerValue];
+        NSInteger nextIndex = [resData[@"nextStartIndex"] integerValue] ?: (startIdx + (NSInteger)rankings.count);
+        BOOL shouldLoadMore = (hasMore || rankings.count >= 200) && nextIndex > 0 && nextIndex < 1000 && nextIndex > self.lastRankFetchedIndex;
+
+        if (shouldLoadMore) {
+            @synchronized(self) {
+                if (isFirstPage) {
+                    self.friendsRank = [waterRefreshAccumulatedRank mutableCopy];
+                } else {
+                    [self.friendsRank addEntriesFromDictionary:pageRank];
+                }
+            }
+            self.lastRankFetchedIndex = nextIndex;
+            [self persistFriendCachesForCurrentUser];
+            NSUInteger epoch = self.accountEpoch;
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1000 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
+                if (self.accountEpoch == epoch && waterFriendRefreshPending && waterRefreshSessionEpoch == epoch) {
+                    [self queryRankPage:nextIndex];
+                }
+            });
+            dispatch_async(dispatch_get_main_queue(), ^{
+                [[NSNotificationCenter defaultCenter] postNotificationName:@"WaterFriendListUpdated" object:nil];
+            });
+            return;
+        }
+
+        // 全部页拉取完成：全量替换为当前账号最新好友榜，并彻底清除非当前账号/已删好友残留
+        NSMutableDictionary *freshRank = [waterRefreshAccumulatedRank mutableCopy] ?: [NSMutableDictionary dictionary];
+        NSSet<NSString *> *validFriendIds = [NSSet setWithArray:freshRank.allKeys];
+        BOOL reachedFullEnd = (!hasMore && nextIndex < 1000 && freshRank.count > 0);
+        NSUInteger prunedNameCount = 0;
+        NSUInteger prunedSelectionTotal = 0;
+        @synchronized(self) {
+            self.friendsRank = freshRank;
+            NSMutableArray<NSString *> *staleNameKeys = [NSMutableArray array];
+            for (NSString *uid in self.friendsName.allKeys) {
+                if (![validFriendIds containsObject:uid] && ![uid isEqualToString:self.myUserId]) {
+                    [staleNameKeys addObject:uid];
+                }
+            }
+            if (staleNameKeys.count) {
+                [self.friendsName removeObjectsForKeys:staleNameKeys];
+                prunedNameCount = staleNameKeys.count;
+            }
+        }
+        if (reachedFullEnd) {
+            NSUInteger r1 = 0, r2 = 0, r3 = 0;
+            self.waterFriendIds = [self pruneFriendSelectionArray:self.waterFriendIds validSet:validFriendIds defaultsKey:@"waterFriendIds" removedCount:&r1];
+            self.energyRainGrantFriends = [self pruneFriendSelectionArray:self.energyRainGrantFriends validSet:validFriendIds defaultsKey:@"energyRainGrantFriends" removedCount:&r2];
+            self.manorHireFriendIds = [self pruneFriendSelectionArray:self.manorHireFriendIds validSet:validFriendIds defaultsKey:@"manorHireFriendIds" removedCount:&r3];
+            prunedSelectionTotal = r1 + r2 + r3;
+        }
+        waterFriendRefreshPending = NO;
+        waterRefreshAccumulatedRank = nil;
+        self.lastRankFetchedIndex = 0;
+        [self persistFriendCachesForCurrentUser];
+        [self ensureFriendProfilesLoaded];
+        if (prunedNameCount > 0 || prunedSelectionTotal > 0) {
+            [self recordStage:[NSString stringWithFormat:@"浇水 · 好友列表全量刷新完成：%lu 位（已清理 %lu 条残留缓存、%lu 条非当前账号勾选）",
+                               (unsigned long)freshRank.count, (unsigned long)prunedNameCount, (unsigned long)prunedSelectionTotal]];
+        } else {
+            [self recordStage:[NSString stringWithFormat:@"浇水 · 好友列表刷新完成：%lu 位", (unsigned long)freshRank.count]];
+        }
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [[NSNotificationCenter defaultCenter] postNotificationName:@"WaterFriendListUpdated" object:nil];
+        });
+        return;
+    }
+
+    // 日常自动扫描：增量合并到当前账号缓存（自动扫描仅查第 1 页，避免截断超过 200 位好友）
+    BOOL hadNewFriends = NO;
+    @synchronized(self) {
+        for (NSString *uid in pageRank) {
+            if (!self.friendsRank[uid]) hadNewFriends = YES;
+            self.friendsRank[uid] = pageRank[uid];
+        }
+    }
     [self ensureFriendProfilesLoaded];
-    [self recordStage:@"浇水 · 已请求刷新好友列表与全量昵称/头像"];
+    [self persistFriendCachesForCurrentUser];
+    if (hadNewFriends) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [[NSNotificationCenter defaultCenter] postNotificationName:@"WaterFriendListUpdated" object:nil];
+        });
+    }
+}
+
+- (BOOL)requestRefreshFriendListWithError:(NSString * _Nullable * _Nullable)errorMessage {
+    [self syncActiveUserIfNeeded];
+    if (!self.jsBridge) {
+        [self probeAndRestoreBridges];
+    }
+    if (!self.jsBridge) {
+        if (errorMessage) {
+            *errorMessage = @"当前账号尚未绑定蚂蚁森林页面，请先进入当前账号的蚂蚁森林首页后再点击刷新。";
+        }
+        [self recordStage:@"浇水 · 刷新好友列表失败：当前账号尚未进入蚂蚁森林首页（未绑定 H5 Bridge）"];
+        return NO;
+    }
+    waterRefreshAccumulatedRank = [NSMutableDictionary dictionary];
+    self.lastRankFetchedIndex = 0;
+    waterFriendRefreshPending = YES;
+    waterRefreshSessionEpoch = self.accountEpoch;
+    sLastProfileQueryTime = 0;
+    [self queryTotalRankWithForce:YES];
+    [self ensureFriendProfilesLoaded];
+    [self recordStage:[NSString stringWithFormat:@"浇水 · 已请求全量刷新当前账号（%@）好友列表与昵称/头像", [self maskedActiveUserDisplay]]];
+    return YES;
+}
+
+- (void)refreshWaterFriends {
+    [self requestRefreshFriendListWithError:nil];
 }
 
 - (void)startScheduledWaterTimer {
@@ -1333,47 +1568,8 @@ static NSTimeInterval sReviveRobFlagScanActiveAt = 0;
 - (void)updateWaterFriendListFromResponse:(NSDictionary *)dict {
     NSArray *contacts = [dict[@"contactsDicArray"] isKindOfClass:NSArray.class] ? dict[@"contactsDicArray"] : nil;
     if (contacts.count) {
-        for (NSDictionary *contact in contacts) {
-            NSString *uid = [AntForestManager extractUserIdFromDictionary:contact];
-            if (uid.length) [self mergeContactInfo:contact forUserId:uid];
-        }
+        [self handleContactsDicArray:contacts];
     }
-    if (!waterFriendRefreshPending) return;
-    NSDictionary *resData = [dict[@"resData"] isKindOfClass:NSDictionary.class] ? dict[@"resData"] : nil;
-    if (!resData) return;
-    // 严格隔离非总榜数据（PK榜/周榜/海洋榜/庄园榜），防止覆盖好友总榜导致串号
-    if (resData[@"pkRanking"] || resData[@"pkDatas"] || resData[@"energyChallengeRank"] ||
-        resData[@"currentEnergyPvpBattleRecord"] || resData[@"seaAreaVOs"] || resData[@"subFarmVO"] ||
-        [[NSString stringWithFormat:@"%@", resData[@"periodType"] ?: @""] isEqualToString:@"week"]) {
-        return;
-    }
-    NSArray *rankings = [resData[@"totalDatas"] isKindOfClass:NSArray.class] ? resData[@"totalDatas"] : nil;
-    if (!rankings.count) rankings = [resData[@"friendRanking"] isKindOfClass:NSArray.class] ? resData[@"friendRanking"] : nil;
-    if (!rankings.count) return;
-    NSMutableDictionary *nextRank = [NSMutableDictionary dictionary];
-    for (NSDictionary *ranking in rankings) {
-        if (![ranking isKindOfClass:NSDictionary.class]) continue;
-        NSString *uid = [AntForestManager extractUserIdFromDictionary:ranking];
-        if (uid.length) {
-            nextRank[uid] = ranking[@"rank"] ?: @0;
-            [self mergeContactInfo:ranking forUserId:uid];
-        }
-    }
-    if (nextRank.count > 0) {
-        @synchronized(self) {
-            [self.friendsRank addEntriesFromDictionary:nextRank];
-        }
-    }
-    NSDictionary *fnSnap = nil;
-    @synchronized(self) { fnSnap = [self.friendsName copy]; }
-    NSData *data = [NSKeyedArchiver archivedDataWithRootObject:fnSnap requiringSecureCoding:NO error:nil];
-    if (data) {
-        [self setUserObject:data forKey:@"friendsName"];
-    }
-    waterFriendRefreshPending = NO;
-    [self ensureFriendProfilesLoaded];
-    [self recordStage:[NSString stringWithFormat:@"浇水 · 好友列表刷新完成：%lu 位", (unsigned long)self.friendsRank.count]];
-    [[NSNotificationCenter defaultCenter] postNotificationName:@"WaterFriendListUpdated" object:nil];
 }
 
 - (void)releaseSelfPriorityForCycle:(NSUInteger)cycle reason:(NSString *)reason {
@@ -1783,7 +1979,7 @@ static dispatch_source_t sBackgroundPulseTimer = nil;
             }
             NSString *saveKey = [self userDefaultsKey:@"friendsBubbles"];
             if (snapshot && saveKey.length) {
-                dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_LOW, 0), ^{
+                dispatch_async(afDefaultsPersistQueue(), ^{
                     NSData *data = [NSKeyedArchiver archivedDataWithRootObject:snapshot requiringSecureCoding:NO error:nil];
                     if (data) {
                         [[NSUserDefaults standardUserDefaults] setObject:data forKey:saveKey];
@@ -9947,23 +10143,14 @@ static NSInteger extractTaskBrowseSeconds(NSDictionary *baseInfo, NSDictionary *
 @synthesize friendsRank = _friendsRank;
 
 - (NSMutableDictionary *)friendsRank {
-    if (!_friendsRank || !_friendsRank.count) {
-        if (!_friendsRank) {
-            _friendsRank = [NSMutableDictionary dictionary];
-        }
+    if (!_friendsRank) {
+        _friendsRank = [NSMutableDictionary dictionary];
         NSData *data = [self userObjectForKey:@"cachedFriendsRank"];
         if (data) {
-            @try {
-                NSError *error = nil;
-                NSSet *classes = [NSSet setWithArray:@[NSDictionary.class, NSString.class, NSNumber.class]];
-                NSDictionary *cached = [NSKeyedUnarchiver unarchivedObjectOfClasses:classes fromData:data error:&error];
-                if (!cached) {
-                    cached = [NSKeyedUnarchiver unarchiveObjectWithData:data];
-                }
-                if ([cached isKindOfClass:NSDictionary.class] && cached.count) {
-                    [_friendsRank addEntriesFromDictionary:cached];
-                }
-            } @catch (__unused NSException *e) {}
+            NSDictionary *cached = afUnarchiveDataSafe(data, NSDictionary.class);
+            if (cached.count) {
+                [_friendsRank addEntriesFromDictionary:cached];
+            }
         }
     }
     return _friendsRank;
@@ -9976,23 +10163,14 @@ static NSInteger extractTaskBrowseSeconds(NSDictionary *baseInfo, NSDictionary *
 @synthesize friendsName = _friendsName;
 
 - (NSMutableDictionary *)friendsName {
-    if (!_friendsName || !_friendsName.count) {
-        if (!_friendsName) {
-            _friendsName = [NSMutableDictionary dictionary];
-        }
+    if (!_friendsName) {
+        _friendsName = [NSMutableDictionary dictionary];
         NSData *data = [self userObjectForKey:@"friendsName"];
         if (data) {
-            @try {
-                NSError *error = nil;
-                NSSet *classes = [NSSet setWithArray:@[NSDictionary.class, NSArray.class, NSString.class, NSNumber.class]];
-                NSDictionary *cached = [NSKeyedUnarchiver unarchivedObjectOfClasses:classes fromData:data error:&error];
-                if (!cached) {
-                    cached = [NSKeyedUnarchiver unarchiveObjectWithData:data];
-                }
-                if ([cached isKindOfClass:NSDictionary.class] && cached.count) {
-                    [_friendsName addEntriesFromDictionary:cached];
-                }
-            } @catch (__unused NSException *e) {}
+            NSDictionary *cached = afUnarchiveDataSafe(data, NSDictionary.class);
+            if (cached.count) {
+                [_friendsName addEntriesFromDictionary:cached];
+            }
         }
     }
     return _friendsName;
@@ -10005,17 +10183,17 @@ static NSInteger extractTaskBrowseSeconds(NSDictionary *baseInfo, NSDictionary *
 @synthesize myUserId = _myUserId;
 
 - (NSString *)myUserId {
-    if (_myUserId.length) return _myUserId;
-    if (self.activeProfileUserId.length) {
+    if (_myUserId.length && ![_myUserId isEqualToString:@"default"]) return _myUserId;
+    if (self.activeProfileUserId.length && ![self.activeProfileUserId isEqualToString:@"default"]) {
         _myUserId = [self.activeProfileUserId copy];
         return _myUserId;
     }
     NSString *saved = [self userStringForKey:@"lastKnownUserId"];
-    if (saved.length) {
+    if (saved.length && ![saved isEqualToString:@"default"]) {
         _myUserId = [saved copy];
         return _myUserId;
     }
-    return nil;
+    return @"";
 }
 
 - (void)setMyUserId:(NSString *)myUserId {
@@ -14394,9 +14572,13 @@ static BOOL oceanPlanLoggedThisRound = NO;
 }
 
 //查询总排行 可以获取所有人的ID
--(void)queryTotalRank{
+-(void)queryTotalRank {
+    [self queryTotalRankWithForce:NO];
+}
+
+-(void)queryTotalRankWithForce:(BOOL)force {
     NSTimeInterval now = [[NSDate date] timeIntervalSince1970];
-    if (self.lastPkInteractionTime > 0 && now - self.lastPkInteractionTime < 25.0) {
+    if (!force && self.lastPkInteractionTime > 0 && now - self.lastPkInteractionTime < 25.0) {
         [self recordStage:@"诊断 · 好友榜查询延后：用户正在浏览PK榜"];
         return;
     }
@@ -15079,10 +15261,18 @@ static BOOL oceanPlanLoggedThisRound = NO;
             NSDictionary *resData = [dict[@"resData"] isKindOfClass:NSDictionary.class] ? dict[@"resData"] : nil;
 
             // 优先识别权威登录账号 UID（绝不被好友页 userBaseInfo 污染），发现切号时立即全量切换配置与内存状态
+            NSString *earlyOpType = [NSString stringWithFormat:@"%@", dict[@"operationType"] ?: (resData[@"operationType"] ?: (self.lastRpcOperationType ?: @""))];
+            BOOL isEarlyFriendHome = ([resData[@"nextAction"] isEqualToString:@"Friend"] || [dict[@"nextAction"] isEqualToString:@"Friend"] || [earlyOpType containsString:@"queryFriendHomePage"]);
             NSDictionary *authLoginBase = [resData[@"loginUserBaseInfo"] isKindOfClass:NSDictionary.class] ? resData[@"loginUserBaseInfo"] :
                                           ([dict[@"loginUserBaseInfo"] isKindOfClass:NSDictionary.class] ? dict[@"loginUserBaseInfo"] : nil);
             NSDictionary *authMyself = [resData[@"myself"] isKindOfClass:NSDictionary.class] ? resData[@"myself"] :
                                        ([dict[@"myself"] isKindOfClass:NSDictionary.class] ? dict[@"myself"] : nil);
+            NSDictionary *earlyUserBase = !isEarlyFriendHome && [resData[@"userBaseInfo"] isKindOfClass:NSDictionary.class] ? resData[@"userBaseInfo"] :
+                                          (!isEarlyFriendHome && [dict[@"userBaseInfo"] isKindOfClass:NSDictionary.class] ? dict[@"userBaseInfo"] : nil);
+            NSDictionary *earlyUserEnergy = !isEarlyFriendHome && [resData[@"userEnergy"] isKindOfClass:NSDictionary.class] ? resData[@"userEnergy"] :
+                                            (!isEarlyFriendHome && [dict[@"userEnergy"] isKindOfClass:NSDictionary.class] ? dict[@"userEnergy"] : nil);
+            NSDictionary *earlyCombineUserBase = (!isEarlyFriendHome && [resData[@"combineHandlerVOMap"] isKindOfClass:NSDictionary.class] && [resData[@"combineHandlerVOMap"][@"userInfo"] isKindOfClass:NSDictionary.class] && [resData[@"combineHandlerVOMap"][@"userInfo"][@"userBaseInfo"] isKindOfClass:NSDictionary.class]) ? resData[@"combineHandlerVOMap"][@"userInfo"][@"userBaseInfo"] :
+                                                 ((!isEarlyFriendHome && [dict[@"combineHandlerVOMap"] isKindOfClass:NSDictionary.class] && [dict[@"combineHandlerVOMap"][@"userInfo"] isKindOfClass:NSDictionary.class] && [dict[@"combineHandlerVOMap"][@"userInfo"][@"userBaseInfo"] isKindOfClass:NSDictionary.class]) ? dict[@"combineHandlerVOMap"][@"userInfo"][@"userBaseInfo"] : nil);
             NSString *authoritativeUid = nil;
             if (authLoginBase) {
                 authoritativeUid = [AntForestManager extractUserIdFromDictionary:authLoginBase] ?: authLoginBase[@"userId"];
@@ -15091,6 +15281,9 @@ static BOOL oceanPlanLoggedThisRound = NO;
                 if (authMyself) {
                     authoritativeUid = [AntForestManager extractUserIdFromDictionary:authMyself] ?: authMyself[@"userId"];
                 }
+            }
+            if (![authoritativeUid isKindOfClass:NSString.class] || !authoritativeUid.length) {
+                authoritativeUid = earlyUserBase[@"userId"] ?: earlyUserEnergy[@"userId"] ?: earlyCombineUserBase[@"userId"];
             }
             if ([authoritativeUid isKindOfClass:NSString.class] && authoritativeUid.length) {
                 if (![authoritativeUid isEqualToString:self.activeProfileUserId]) {
@@ -15795,64 +15988,10 @@ static BOOL oceanPlanLoggedThisRound = NO;
                     [self receiveAnimalEnergyWithPropId:cCode propType:cCode animalId:cCode energy:cEnergy name:cName isCollected:NO];
                 }
             }
-            // 总开关关闭时仍保留只读的好友通讯录与好友总榜缓存更新，确保手动选好友与切号后列表立即可用
-            if (!self.enableGlobalAutomation) {
-                if ([dict objectForKey:@"contactsDicArray"]) {
-                    NSArray *cArr = [dict objectForKey:@"contactsDicArray"];
-                    for (NSDictionary *cdict in cArr) {
-                        NSString *cid = [AntForestManager extractUserIdFromDictionary:cdict];
-                        if (cid.length) [self mergeContactInfo:cdict forUserId:cid];
-                    }
-                    NSDictionary *fnSnap = nil;
-                    @synchronized(self) { fnSnap = [self.friendsName copy]; }
-                    NSData *data = [NSKeyedArchiver archivedDataWithRootObject:fnSnap requiringSecureCoding:NO error:nil];
-                    if (data) [self setUserObject:data forKey:@"friendsName"];
-                    dispatch_async(dispatch_get_main_queue(), ^{
-                        [[NSNotificationCenter defaultCenter] postNotificationName:@"WaterFriendListUpdated" object:nil];
-                    });
-                }
-                NSArray *roRankArr = isTotalRankResponse ? (([resData[@"totalDatas"] isKindOfClass:NSArray.class] && [resData[@"totalDatas"] count] > 0) ? resData[@"totalDatas"] : (([dict[@"totalDatas"] isKindOfClass:NSArray.class] && [dict[@"totalDatas"] count] > 0) ? dict[@"totalDatas"] : ([resData[@"friendRanking"] isKindOfClass:NSArray.class] ? resData[@"friendRanking"] : ([dict[@"friendRanking"] isKindOfClass:NSArray.class] ? dict[@"friendRanking"] : nil)))) : nil;
-                if (roRankArr.count > 0) {
-                    NSMutableDictionary *fr = self.friendsRank;
-                    NSMutableDictionary *fn = self.friendsName;
-                    for (NSDictionary *item in roRankArr) {
-                        if (![item isKindOfClass:NSDictionary.class]) continue;
-                        NSString *uid = [AntForestManager extractUserIdFromDictionary:item];
-                        if (!uid.length) continue;
-                        if (item[@"rank"]) fr[uid] = item[@"rank"];
-                        [self mergeContactInfo:item forUserId:uid];
-                    }
-                    NSDictionary *frSnap = [fr copy];
-                    NSDictionary *fnSnap = nil;
-                    @synchronized(self) { fnSnap = [fn copy]; }
-                    NSString *rankKey = [self userDefaultsKey:@"cachedFriendsRank"];
-                    NSString *nameKey = [self userDefaultsKey:@"friendsName"];
-                    dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_LOW, 0), ^{
-                        NSData *rankData = [NSKeyedArchiver archivedDataWithRootObject:frSnap requiringSecureCoding:NO error:nil];
-                        if (rankData && rankKey.length) [[NSUserDefaults standardUserDefaults] setObject:rankData forKey:rankKey];
-                        NSData *nameData = [NSKeyedArchiver archivedDataWithRootObject:fnSnap requiringSecureCoding:NO error:nil];
-                        if (nameData && nameKey.length) [[NSUserDefaults standardUserDefaults] setObject:nameData forKey:nameKey];
-                    });
-                    if (waterFriendRefreshPending) {
-                        [self ensureFriendProfilesLoaded];
-                        BOOL hasMore = [resData[@"hasMore"] boolValue] || [resData[@"hasNext"] boolValue];
-                        NSInteger nextIndex = [resData[@"nextStartIndex"] integerValue] ?: [resData[@"startIndex"] integerValue] + roRankArr.count;
-                        if ((hasMore || roRankArr.count >= 200) && nextIndex > 0 && nextIndex < 1000 && nextIndex > self.lastRankFetchedIndex) {
-                            self.lastRankFetchedIndex = nextIndex;
-                            NSUInteger epoch = self.accountEpoch;
-                            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1000 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
-                                if (self.accountEpoch == epoch && waterFriendRefreshPending) {
-                                    [self queryRankPage:nextIndex];
-                                }
-                            });
-                        } else {
-                            waterFriendRefreshPending = NO;
-                            dispatch_async(dispatch_get_main_queue(), ^{
-                                [[NSNotificationCenter defaultCenter] postNotificationName:@"WaterFriendListUpdated" object:nil];
-                            });
-                        }
-                    }
-                }
+            // 无论总开关或自动收取开关是否开启，均统一处理总榜缓存更新与手动全量刷新（确保切号与手动刷新立即生效并清理非当前账号好友）
+            NSArray *roRankArr = isTotalRankResponse ? (([resData[@"totalDatas"] isKindOfClass:NSArray.class] && [resData[@"totalDatas"] count] > 0) ? resData[@"totalDatas"] : (([dict[@"totalDatas"] isKindOfClass:NSArray.class] && [dict[@"totalDatas"] count] > 0) ? dict[@"totalDatas"] : ([resData[@"friendRanking"] isKindOfClass:NSArray.class] ? resData[@"friendRanking"] : ([dict[@"friendRanking"] isKindOfClass:NSArray.class] ? dict[@"friendRanking"] : nil)))) : nil;
+            if (roRankArr.count > 0) {
+                [self applyTotalRankPage:roRankArr resData:resData ?: dict];
             }
         }
         [self recordCollectedEnergyFromResponse:args];
@@ -16271,7 +16410,7 @@ static BOOL oceanPlanLoggedThisRound = NO;
                     }
                     NSString *fbKey = [self userDefaultsKey:@"friendsBubbles"];
                     if (fbSnapshot && fbKey.length) {
-                        dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_LOW, 0), ^{
+                        dispatch_async(afDefaultsPersistQueue(), ^{
                             NSData *data = [NSKeyedArchiver archivedDataWithRootObject:fbSnapshot requiringSecureCoding:NO error:nil];
                             if (data) {
                                 [[NSUserDefaults standardUserDefaults] setObject:data forKey:fbKey];
@@ -16402,23 +16541,7 @@ static BOOL oceanPlanLoggedThisRound = NO;
             } else if (takeLookRunning && [respId containsString:@"af_silent_friend_"]) {
                 [self advanceTakeLookForFriend:takeLookCurrentFriendId];
             }
-            // 匹配用户名与头像（合并保留全昵称与头像URL，避免覆盖丢字段，并实时通知好友选择页刷新）
-            if([dict objectForKey:@"contactsDicArray"]) {
-                NSArray *cArr = [dict objectForKey:@"contactsDicArray"];
-                for(NSDictionary *cdict in cArr) {
-                    NSString *userId = [AntForestManager extractUserIdFromDictionary:cdict];
-                    if (userId.length) [self mergeContactInfo:cdict forUserId:userId];
-                }
-                NSDictionary *fnSnap = nil;
-                @synchronized(self) { fnSnap = [self.friendsName copy]; }
-                NSData *data = [NSKeyedArchiver archivedDataWithRootObject:fnSnap requiringSecureCoding:NO error:nil];
-                if (data) {
-                    [self setUserObject:data forKey:@"friendsName"];
-                }
-                dispatch_async(dispatch_get_main_queue(), ^{
-                    [[NSNotificationCenter defaultCenter] postNotificationName:@"WaterFriendListUpdated" object:nil];
-                });
-            }
+            // contactsDicArray 已在上方 updateWaterFriendListFromResponse: -> handleContactsDicArray: 中统一隔离处理
             // 先查询本人首页；严格的“本人收取完成后再查好友”由独立修复处理。
             if (!resData) resData = [dict[@"resData"] isKindOfClass:NSDictionary.class] ? dict[@"resData"] : nil;
             if(resData && resData[@"myself"]) {
@@ -16504,62 +16627,9 @@ static BOOL oceanPlanLoggedThisRound = NO;
                     }
                 }
             }
-            //匹配排行（仅在确认是总榜回包时更新 friendsRank 与分页，绝不覆盖其他榜单）
-            NSArray *rankTotalArr = isTotalRankResponse ? (([resData[@"totalDatas"] isKindOfClass:NSArray.class] && [resData[@"totalDatas"] count] > 0) ? resData[@"totalDatas"] : (([dict[@"totalDatas"] isKindOfClass:NSArray.class] && [dict[@"totalDatas"] count] > 0) ? dict[@"totalDatas"] : ([resData[@"friendRanking"] isKindOfClass:NSArray.class] ? resData[@"friendRanking"] : ([dict[@"friendRanking"] isKindOfClass:NSArray.class] ? dict[@"friendRanking"] : nil)))) : nil;
-            if (rankTotalArr.count > 0) {
-                NSMutableDictionary *fr = [[AntForestManager sharedInstance] friendsRank];
-                NSMutableDictionary *fn = [[AntForestManager sharedInstance] friendsName];
-                BOOL nameUpdated = NO;
-                for(NSDictionary *dictTotalRank in rankTotalArr) {
-                    NSString *userId = [AntForestManager extractUserIdFromDictionary:dictTotalRank];
-                    if (!userId.length) continue;
-                    if (self.enableAutoRevive && canReviveFriendBubble(dictTotalRank)) {
-                        [self queueAutoReviveForUser:userId];
-                    }
-                    NSString *rank = [dictTotalRank objectForKey:@"rank"];
-                    NSString *uid = [AntForestManager extractUserIdFromDictionary:dictTotalRank];
-                    if (uid.length) {
-                        if (rank) [fr setObject:rank forKey:uid];
-                        [self mergeContactInfo:dictTotalRank forUserId:uid];
-                        nameUpdated = YES;
-                    }
-                }
-                [self ensureFriendProfilesLoaded];
-                NSDictionary *frSnapshot = [fr copy];
-                NSDictionary *fnSnapshot = nil;
-                @synchronized(self) { fnSnapshot = nameUpdated ? [fn copy] : nil; }
-                NSString *rankKey = [self userDefaultsKey:@"cachedFriendsRank"];
-                NSString *nameKey = [self userDefaultsKey:@"friendsName"];
-                dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_LOW, 0), ^{
-                    NSData *rankData = [NSKeyedArchiver archivedDataWithRootObject:frSnapshot requiringSecureCoding:NO error:nil];
-                    if (rankData && rankKey.length) {
-                        [[NSUserDefaults standardUserDefaults] setObject:rankData forKey:rankKey];
-                    }
-                    if (fnSnapshot && nameKey.length) {
-                        NSData *data = [NSKeyedArchiver archivedDataWithRootObject:fnSnapshot requiringSecureCoding:NO error:nil];
-                        if (data) {
-                            [[NSUserDefaults standardUserDefaults] setObject:data forKey:nameKey];
-                        }
-                    }
-                });
-                if (self.isScanRunning) {
-                    self.lastSilentRankCallbackId = nil;
-                    // 严禁将全量森林好友排行榜盲扫给海洋 cleanFriendOcean（避免触发风控），海洋好友清理仅由 queryOceanFriendList 服务端列表驱动
-                    // 仅在设置页手动刷新浇水列表时执行分页补全，日常自动扫描绝不自动翻页覆盖
-                    BOOL shouldPaginate = waterFriendRefreshPending;
-                    if (shouldPaginate) {
-                        BOOL hasMore = [resData[@"hasMore"] boolValue] || [resData[@"hasNext"] boolValue];
-                        NSInteger nextIndex = [resData[@"nextStartIndex"] integerValue] ?: [resData[@"startIndex"] integerValue] + rankTotalArr.count;
-                        if ((hasMore || rankTotalArr.count >= 200) && nextIndex > 0 && nextIndex < 1000) {
-                            if (nextIndex > self.lastRankFetchedIndex) {
-                                self.lastRankFetchedIndex = nextIndex;
-                                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1000 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
-                                    [self queryRankPage:nextIndex];
-                                });
-                            }
-                        }
-                    }
-                }
+            // 总榜缓存与手动刷新分页已在上方 applyTotalRankPage:resData: 统一完成，此处仅在自动扫描时复位游标
+            if (isTotalRankResponse && self.isScanRunning && (resData[@"totalDatas"] || dict[@"totalDatas"] || resData[@"friendRanking"] || dict[@"friendRanking"])) {
+                self.lastSilentRankCallbackId = nil;
             }
             
             
@@ -16849,10 +16919,14 @@ static NSArray<NSString *> *afAllPerUserLegacyKeys(void) {
     waterCurrentBizNo = nil;
     waterRunReason = nil;
     waterFriendRefreshPending = NO;
+    waterRefreshSessionEpoch = 0;
+    waterRefreshAccumulatedRank = nil;
+    sLastProfileQueryTime = 0;
     waterLaunchAttempted = NO;
     collectAfterLaunchWater = NO;
 
     @synchronized (self) {
+        [sPendingAccountQueryUids removeAllObjects];
         [recordedCollectedBubbles removeAllObjects];
         [pendingCollectBubbles removeAllObjects];
         [takeLookVisitedFriends removeAllObjects];
@@ -17215,6 +17289,36 @@ static NSArray<NSString *> *afAllPerUserLegacyKeys(void) {
             }
         });
     }
+}
+
+- (BOOL)syncActiveUserIfNeededWithThrottle:(NSTimeInterval)minInterval {
+    if (!self.activeUserIdDetector) return NO;
+    NSTimeInterval now = [[NSDate date] timeIntervalSince1970];
+    if (minInterval > 0 && sLastActiveUserDetectAt > 0 && (now - sLastActiveUserDetectAt) < minInterval) {
+        return NO;
+    }
+    sLastActiveUserDetectAt = now;
+    NSString *detectedUid = nil;
+    @try {
+        detectedUid = self.activeUserIdDetector();
+    } @catch (__unused NSException *e) {
+        detectedUid = nil;
+    }
+    if (![detectedUid isKindOfClass:NSString.class] || !detectedUid.length || [detectedUid isEqualToString:@"default"]) {
+        return NO;
+    }
+    if (![detectedUid isEqualToString:self.activeProfileUserId]) {
+        [self switchToUserId:detectedUid preservingBridge:nil];
+        return YES;
+    }
+    if (![self.myUserId isEqualToString:detectedUid]) {
+        self.myUserId = detectedUid;
+    }
+    return NO;
+}
+
+- (BOOL)syncActiveUserIfNeeded {
+    return [self syncActiveUserIfNeededWithThrottle:0];
 }
 
 - (NSString *)maskedActiveUserDisplay {

@@ -51,6 +51,22 @@ grep -Fq 'AntForestProbe_%@.log' "$source_file"
 grep -Fq 'AntForestAccountSwitched' "$source_file"
 grep -Fq 'AntForestAccountSwitched' "$entry_file"
 grep -Fq 'maskedActiveUserDisplay' "$entry_file"
+grep -Fq 'activeUserIdDetector' "$header_file"
+grep -Fq 'syncActiveUserIfNeeded' "$header_file"
+grep -Fq 'detectCurrentAlipayNativeUserId' "$entry_file"
+grep -Fq 'syncAccountFromResponsePayload' "$entry_file"
+grep -Fq 'requestRefreshFriendListWithError:' "$source_file"
+grep -Fq 'applyTotalRankPage:' "$source_file"
+grep -Fq 'pruneFriendSelectionArray:' "$source_file"
+grep -Fq 'portTriggerFriendListRefresh' "$entry_file"
+# Ensure all 10 stateful panels observe AntForestAccountSwitched (including Interval & TaskInterval panels)
+account_observer_count="$(grep -c 'AntForestAccountSwitched' "$entry_file")"
+if [ "$account_observer_count" -lt 11 ]; then
+    echo "FAIL: Expected at least 11 AntForestAccountSwitched observers in PortEntry.m (10 panels + leaf button), found $account_observer_count"
+    exit 1
+fi
+# Ensure myUserId never returns @"default"
+grep -Fq '![self.activeProfileUserId isEqualToString:@"default"]' "$source_file"
 # Ensure PortEntry.m no longer writes per-user keys directly to flat NSUserDefaults
 if grep -En 'standardUserDefaults.*(enableAuto|enableSelf|enableBackground|enableScheduled|enableWater|waterReminder|waterEnergyId|waterFriendIds|waterScheduledTimes|scheduledCollectTimes|backgroundIntervalMinutes|rewardTaskStartTime|energyRainGrantFriends|manorHireFriendIds|logRecord|todayCollectedEnergy|totalCollectedEnergy)' "$entry_file"; then
     echo "FAIL: PortEntry.m has direct standardUserDefaults access for user-bound key"

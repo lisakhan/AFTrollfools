@@ -131,6 +131,9 @@ static id stepSimulatorHKStatisticsSumQuantity(id self, SEL _cmd) {
 - (void)switchToUserId:(NSString *)userId {
     (void)userId;
     [self reloadSettings];
+    if (self.effectivelyEnabled) {
+        [self installAvailableHooks];
+    }
 }
 
 - (void)updateEnabled:(BOOL)enabled minStep:(NSInteger)minStep maxStep:(NSInteger)maxStep mode:(AFStepSimulatorMode)mode {

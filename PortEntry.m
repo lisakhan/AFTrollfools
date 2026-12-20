@@ -2,10 +2,169 @@
 #import <UIKit/UIKit.h>
 #import <objc/message.h>
 #import <objc/runtime.h>
+#import <dlfcn.h>
 #import <math.h>
 
 #import "antforest/AntForestManager.h"
 #import "antforest/StepSimulator.h"
+
+static BOOL isValidAlipayUserId(id value) {
+    if (![value isKindOfClass:NSString.class]) return NO;
+    NSString *uid = [(NSString *)value stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    if (uid.length < 10 || uid.length > 32 || [uid isEqualToString:@"default"]) return NO;
+    for (NSUInteger i = 0; i < uid.length; i++) {
+        unichar c = [uid characterAtIndex:i];
+        if (c < '0' || c > '9') return NO;
+    }
+    return YES;
+}
+
+static NSString *extractUserIdFromNativeObject(id obj, NSUInteger depth) {
+    if (!obj || depth > 3) return nil;
+    if (isValidAlipayUserId(obj)) {
+        return [(NSString *)obj stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    }
+    if ([obj isKindOfClass:NSDictionary.class]) {
+        NSDictionary *dict = (NSDictionary *)obj;
+        for (NSString *k in @[@"userId", @"userID", @"uid", @"loginUserId"]) {
+            if (isValidAlipayUserId(dict[k])) return dict[k];
+        }
+        return nil;
+    }
+    for (NSString *selName in @[@"userId", @"userID", @"currentUserId", @"myUserId", @"loginUserId"]) {
+        SEL sel = NSSelectorFromString(selName);
+        if ([obj respondsToSelector:sel]) {
+            @try {
+                id val = ((id (*)(id, SEL))objc_msgSend)(obj, sel);
+                if (isValidAlipayUserId(val)) {
+                    return [(NSString *)val stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+                }
+            } @catch (__unused NSException *e) {}
+        }
+    }
+    if (depth < 3) {
+        for (NSString *subSelName in @[@"userInfo", @"curUser", @"currentUser", @"loginUserInfo", @"accountInfo"]) {
+            SEL sel = NSSelectorFromString(subSelName);
+            if ([obj respondsToSelector:sel]) {
+                @try {
+                    id sub = ((id (*)(id, SEL))objc_msgSend)(obj, sel);
+                    NSString *nested = extractUserIdFromNativeObject(sub, depth + 1);
+                    if (nested.length) return nested;
+                } @catch (__unused NSException *e) {}
+            }
+        }
+    }
+    return nil;
+}
+
+static NSString *detectCurrentAlipayNativeUserId(void) {
+    @try {
+        // 1. mPaaS / Alipay DTContextGet() -> userInfo / SSAuthService / SAAccountService
+        typedef id (*DTContextGetFunc)(void);
+        static DTContextGetFunc dtContextGetFn = NULL;
+        static dispatch_once_t dtOnce;
+        dispatch_once(&dtOnce, ^{
+            dtContextGetFn = (DTContextGetFunc)dlsym(RTLD_DEFAULT, "DTContextGet");
+        });
+        if (dtContextGetFn) {
+            id ctx = dtContextGetFn();
+            NSString *uid = extractUserIdFromNativeObject(ctx, 0);
+            if (uid.length) return uid;
+            SEL findSvcSel = NSSelectorFromString(@"findServiceByName:");
+            if (ctx && [ctx respondsToSelector:findSvcSel]) {
+                for (NSString *svcName in @[@"SSAuthService", @"SAAccountService", @"SocialSdkService", @"APSocialAccountService"]) {
+                    @try {
+                        id svc = ((id (*)(id, SEL, id))objc_msgSend)(ctx, findSvcSel, svcName);
+                        uid = extractUserIdFromNativeObject(svc, 0);
+                        if (uid.length) return uid;
+                    } @catch (__unused NSException *e) {}
+                }
+            }
+        }
+
+        // 2. APDataCenter.defaultDataCenter.currentUserId
+        Class dcClass = NSClassFromString(@"APDataCenter");
+        SEL defaultDcSel = NSSelectorFromString(@"defaultDataCenter");
+        if (dcClass && [dcClass respondsToSelector:defaultDcSel]) {
+            id dc = ((id (*)(id, SEL))objc_msgSend)(dcClass, defaultDcSel);
+            NSString *uid = extractUserIdFromNativeObject(dc, 0);
+            if (uid.length) return uid;
+        }
+
+        // 3. 常见支付宝账号服务单例兜底
+        for (NSString *clsName in @[@"SSAuthService", @"SAAccountService", @"APSocialAccountService", @"ALULoginContext"]) {
+            Class cls = NSClassFromString(clsName);
+            if (!cls) continue;
+            for (NSString *instSelName in @[@"sharedInstance", @"defaultService", @"sharedService", @"sharedContext"]) {
+                SEL instSel = NSSelectorFromString(instSelName);
+                if ([cls respondsToSelector:instSel]) {
+                    @try {
+                        id inst = ((id (*)(id, SEL))objc_msgSend)(cls, instSel);
+                        NSString *uid = extractUserIdFromNativeObject(inst, 0);
+                        if (uid.length) return uid;
+                    } @catch (__unused NSException *e) {}
+                }
+            }
+        }
+    } @catch (__unused NSException *e) {}
+    return nil;
+}
+
+static void syncAccountFromResponsePayload(id value, id bridge, NSURL *ctrlUrl) {
+    if (![value isKindOfClass:NSDictionary.class]) return;
+    NSDictionary *dict = (NSDictionary *)value;
+    NSDictionary *resData = [dict[@"resData"] isKindOfClass:NSDictionary.class] ? dict[@"resData"] : nil;
+    NSString *opType = [NSString stringWithFormat:@"%@", dict[@"operationType"] ?: (resData[@"operationType"] ?: @"")];
+    BOOL isFriendHome = ([resData[@"nextAction"] isEqualToString:@"Friend"] ||
+                         [dict[@"nextAction"] isEqualToString:@"Friend"] ||
+                         [opType containsString:@"queryFriendHomePage"]);
+    NSString *uid = nil;
+    NSDictionary *loginBase = [resData[@"loginUserBaseInfo"] isKindOfClass:NSDictionary.class] ? resData[@"loginUserBaseInfo"] :
+                              ([dict[@"loginUserBaseInfo"] isKindOfClass:NSDictionary.class] ? dict[@"loginUserBaseInfo"] : nil);
+    if (loginBase) {
+        uid = [AntForestManager extractUserIdFromDictionary:loginBase] ?: loginBase[@"userId"];
+    }
+    if (!isValidAlipayUserId(uid)) {
+        NSDictionary *myself = [resData[@"myself"] isKindOfClass:NSDictionary.class] ? resData[@"myself"] :
+                               ([dict[@"myself"] isKindOfClass:NSDictionary.class] ? dict[@"myself"] : nil);
+        if (myself) {
+            uid = [AntForestManager extractUserIdFromDictionary:myself] ?: myself[@"userId"];
+        }
+    }
+    if (!isValidAlipayUserId(uid) && !isFriendHome) {
+        NSDictionary *userBase = [resData[@"userBaseInfo"] isKindOfClass:NSDictionary.class] ? resData[@"userBaseInfo"] :
+                                 ([dict[@"userBaseInfo"] isKindOfClass:NSDictionary.class] ? dict[@"userBaseInfo"] : nil);
+        NSDictionary *userEnergy = [resData[@"userEnergy"] isKindOfClass:NSDictionary.class] ? resData[@"userEnergy"] :
+                                   ([dict[@"userEnergy"] isKindOfClass:NSDictionary.class] ? dict[@"userEnergy"] : nil);
+        NSDictionary *combineUserBase = ([resData[@"combineHandlerVOMap"] isKindOfClass:NSDictionary.class] && [resData[@"combineHandlerVOMap"][@"userInfo"] isKindOfClass:NSDictionary.class] && [resData[@"combineHandlerVOMap"][@"userInfo"][@"userBaseInfo"] isKindOfClass:NSDictionary.class])
+            ? resData[@"combineHandlerVOMap"][@"userInfo"][@"userBaseInfo"] : nil;
+        uid = userBase[@"userId"] ?: userEnergy[@"userId"] ?: combineUserBase[@"userId"];
+    }
+    if (!isValidAlipayUserId(uid)) {
+        // 兼容蚂蚁庄园回包中的主农场主 UID（subFarmVO.masterUserId / farmMaster）
+        NSDictionary *subFarm = [resData[@"subFarmVO"] isKindOfClass:NSDictionary.class] ? resData[@"subFarmVO"] :
+                                ([dict[@"subFarmVO"] isKindOfClass:NSDictionary.class] ? dict[@"subFarmVO"] : nil);
+        if (subFarm && [subFarm[@"masterUserId"] isKindOfClass:NSString.class]) {
+            BOOL isMyManor = ([subFarm[@"self"] boolValue] || [resData[@"self"] boolValue] || !subFarm[@"friendUserId"]);
+            if (isMyManor && isValidAlipayUserId(subFarm[@"masterUserId"])) {
+                uid = subFarm[@"masterUserId"];
+            }
+        }
+    }
+    if (isValidAlipayUserId(uid)) {
+        AntForestManager *manager = [AntForestManager sharedInstance];
+        if (![uid isEqualToString:manager.activeProfileUserId]) {
+            BOOL preserveAsForestBridge = NO;
+            if (bridge && !isFriendHome && ctrlUrl && ![AntForestManager isManorURL:ctrlUrl]) {
+                NSString *urlLower = [ctrlUrl.absoluteString lowercaseString] ?: @"";
+                BOOL looksLikeForestHome = ([urlLower containsString:@"180020010001247580"] || [urlLower containsString:@"60000002"]) && [urlLower containsString:@"home.html"];
+                BOOL hasOtherUserParam = [ctrlUrl.absoluteString containsString:@"userId="] && ![ctrlUrl.absoluteString containsString:[NSString stringWithFormat:@"userId=%@", uid]];
+                preserveAsForestBridge = (looksLikeForestHome && !hasOtherUserParam);
+            }
+            [manager switchToUserId:uid preservingBridge:(preserveAsForestBridge ? bridge : nil)];
+        }
+    }
+}
 
 static void (*originalViewDidLoad)(id, SEL);
 static void (*originalViewDidAppear)(id, SEL, BOOL);
@@ -1133,9 +1292,13 @@ static void installEarnEnergyCollector(id controller) {
 @end
 
 @interface AntForestIntervalPanel : UIViewController
+@property (nonatomic, strong) UISlider *slider;
+@property (nonatomic, strong) UILabel *valueLabel;
 @end
 
 @interface AntForestTaskIntervalPanel : UIViewController
+@property (nonatomic, strong) UISlider *slider;
+@property (nonatomic, strong) UILabel *valueLabel;
 @end
 
 @interface AntForestStepSimulatorPanel : UIViewController
@@ -1152,6 +1315,7 @@ static void installEarnEnergyCollector(id controller) {
 
 @interface AntForestSettingsPanel : UIViewController
 @property (nonatomic, strong) UIButton *stepSimulatorButton;
+@property (nonatomic, strong) UIButton *waterButton;
 @property (nonatomic, strong) UIButton *rewardButton;
 @property (nonatomic, strong) UIButton *rainGrantButton;
 @property (nonatomic, strong) UIButton *manorHireButton;
@@ -1217,14 +1381,18 @@ static void installEarnEnergyCollector(id controller) {
     [backButton addAction:[UIAction actionWithHandler:^(__unused UIAction *action) { [self dismissViewControllerAnimated:YES completion:nil]; }] forControlEvents:UIControlEventTouchUpInside];
     UILabel *title = [[UILabel alloc] init]; title.text = @"后台循环间隔"; title.font = [UIFont boldSystemFontOfSize:20]; title.translatesAutoresizingMaskIntoConstraints = NO;
     UILabel *hint = [[UILabel alloc] init]; hint.text = @"每隔设定时长自动巡检收能量、照看蚂蚁庄园并执行日常任务（需开启自动化总开关并保持森林页或真后台保活）"; hint.font = [UIFont systemFontOfSize:13]; hint.textColor = UIColor.secondaryLabelColor; hint.numberOfLines = 0; hint.textAlignment = NSTextAlignmentCenter; hint.translatesAutoresizingMaskIntoConstraints = NO;
-    UISlider *slider = [[UISlider alloc] init]; slider.minimumValue = 1; slider.maximumValue = 60; slider.value = [AntForestManager.sharedInstance userIntegerForKey:@"backgroundIntervalMinutes" defaultValue:5]; slider.translatesAutoresizingMaskIntoConstraints = NO;
+    UISlider *slider = [[UISlider alloc] init]; slider.minimumValue = 1; slider.maximumValue = 60; slider.translatesAutoresizingMaskIntoConstraints = NO;
+    self.slider = slider;
     UILabel *value = [[UILabel alloc] init]; value.font = [UIFont systemFontOfSize:18 weight:UIFontWeightSemibold]; value.textColor = [UIColor colorWithRed:0.07 green:0.31 blue:0.18 alpha:1.0]; value.translatesAutoresizingMaskIntoConstraints = NO;
-    void (^update)(void) = ^{ value.text = [NSString stringWithFormat:@"%d 分钟", (int)lroundf(slider.value)]; };
-    update();
-    [slider addAction:[UIAction actionWithHandler:^(__unused UIAction *action) { slider.value = roundf(slider.value); update(); }] forControlEvents:UIControlEventValueChanged];
+    self.valueLabel = value;
+    __weak typeof(self) weakSelf = self;
+    [slider addAction:[UIAction actionWithHandler:^(__unused UIAction *action) {
+        weakSelf.slider.value = roundf(weakSelf.slider.value);
+        [weakSelf updateValueLabel];
+    }] forControlEvents:UIControlEventValueChanged];
     UIButton *save = [UIButton buttonWithType:UIButtonTypeSystem]; [save setTitle:@"保存" forState:UIControlStateNormal]; save.titleLabel.font = [UIFont systemFontOfSize:17 weight:UIFontWeightSemibold]; save.translatesAutoresizingMaskIntoConstraints = NO;
     [save addAction:[UIAction actionWithHandler:^(__unused UIAction *action) {
-        NSInteger minutes = MAX(1, lroundf(slider.value));
+        NSInteger minutes = MAX(1, lroundf(weakSelf.slider.value));
         AntForestManager *manager = AntForestManager.sharedInstance;
         manager.collectInterval = minutes * 60;
         [manager setUserInteger:minutes forKey:@"backgroundIntervalMinutes"];
@@ -1232,7 +1400,7 @@ static void installEarnEnergyCollector(id controller) {
             [manager startAutoCollectTimerWithInterval:manager.collectInterval];
         }
         [[NSNotificationCenter defaultCenter] postNotificationName:@"AntForestGlobalStateChanged" object:manager];
-        [self dismissViewControllerAnimated:YES completion:nil];
+        [weakSelf dismissViewControllerAnimated:YES completion:nil];
     }] forControlEvents:UIControlEventTouchUpInside];
     [self.view addSubview:backButton]; [self.view addSubview:title]; [self.view addSubview:hint]; [self.view addSubview:slider]; [self.view addSubview:value]; [self.view addSubview:save];
     [NSLayoutConstraint activateConstraints:@[
@@ -1243,6 +1411,22 @@ static void installEarnEnergyCollector(id controller) {
         [slider.topAnchor constraintEqualToAnchor:value.bottomAnchor constant:20], [slider.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor constant:28], [slider.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor constant:-28],
         [save.topAnchor constraintEqualToAnchor:slider.bottomAnchor constant:24], [save.centerXAnchor constraintEqualToAnchor:self.view.centerXAnchor],
     ]];
+    [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(onAccountSwitched) name:@"AntForestAccountSwitched" object:nil];
+    [self onAccountSwitched];
+}
+- (void)viewWillAppear:(BOOL)animated {
+    [super viewWillAppear:animated];
+    [[AntForestManager sharedInstance] syncActiveUserIfNeeded];
+    [self onAccountSwitched];
+}
+- (void)dealloc { [[NSNotificationCenter defaultCenter] removeObserver:self]; }
+- (void)updateValueLabel {
+    self.valueLabel.text = [NSString stringWithFormat:@"%d 分钟", (int)lroundf(self.slider.value)];
+}
+- (void)onAccountSwitched {
+    NSInteger minutes = MAX(1, MIN(60, [AntForestManager.sharedInstance userIntegerForKey:@"backgroundIntervalMinutes" defaultValue:5]));
+    self.slider.value = (float)minutes;
+    [self updateValueLabel];
 }
 @end
 
@@ -1257,21 +1441,24 @@ static void installEarnEnergyCollector(id controller) {
     [backButton addAction:[UIAction actionWithHandler:^(__unused UIAction *action) { [self dismissViewControllerAnimated:YES completion:nil]; }] forControlEvents:UIControlEventTouchUpInside];
     UILabel *title = [[UILabel alloc] init]; title.text = @"任务排队等待间隔"; title.font = [UIFont boldSystemFontOfSize:20]; title.translatesAutoresizingMaskIntoConstraints = NO;
     UILabel *hint = [[UILabel alloc] init]; hint.text = @"所有自动化任务均严格单轨顺序执行（无并行）。设置相邻两个任务之间的冷却等待时长（3~60 秒，默认 8 秒）。"; hint.font = [UIFont systemFontOfSize:13]; hint.textColor = UIColor.secondaryLabelColor; hint.numberOfLines = 0; hint.textAlignment = NSTextAlignmentCenter; hint.translatesAutoresizingMaskIntoConstraints = NO;
-    NSInteger currentSec = MAX(3, MIN(60, (NSInteger)lround(AntForestManager.sharedInstance.taskIntervalSeconds ?: 8)));
-    UISlider *slider = [[UISlider alloc] init]; slider.minimumValue = 3; slider.maximumValue = 60; slider.value = (float)currentSec; slider.translatesAutoresizingMaskIntoConstraints = NO;
+    UISlider *slider = [[UISlider alloc] init]; slider.minimumValue = 3; slider.maximumValue = 60; slider.translatesAutoresizingMaskIntoConstraints = NO;
+    self.slider = slider;
     UILabel *value = [[UILabel alloc] init]; value.font = [UIFont systemFontOfSize:18 weight:UIFontWeightSemibold]; value.textColor = [UIColor colorWithRed:0.07 green:0.31 blue:0.18 alpha:1.0]; value.translatesAutoresizingMaskIntoConstraints = NO;
-    void (^update)(void) = ^{ value.text = [NSString stringWithFormat:@"%d 秒 / 任务", (int)lroundf(slider.value)]; };
-    update();
-    [slider addAction:[UIAction actionWithHandler:^(__unused UIAction *action) { slider.value = roundf(slider.value); update(); }] forControlEvents:UIControlEventValueChanged];
+    self.valueLabel = value;
+    __weak typeof(self) weakSelf = self;
+    [slider addAction:[UIAction actionWithHandler:^(__unused UIAction *action) {
+        weakSelf.slider.value = roundf(weakSelf.slider.value);
+        [weakSelf updateValueLabel];
+    }] forControlEvents:UIControlEventValueChanged];
     UIButton *save = [UIButton buttonWithType:UIButtonTypeSystem]; [save setTitle:@"保存" forState:UIControlStateNormal]; save.titleLabel.font = [UIFont systemFontOfSize:17 weight:UIFontWeightSemibold]; save.translatesAutoresizingMaskIntoConstraints = NO;
     [save addAction:[UIAction actionWithHandler:^(__unused UIAction *action) {
-        NSInteger sec = MAX(3, MIN(60, lroundf(slider.value)));
+        NSInteger sec = MAX(3, MIN(60, lroundf(weakSelf.slider.value)));
         AntForestManager *manager = AntForestManager.sharedInstance;
         manager.taskIntervalSeconds = (NSTimeInterval)sec;
         [manager setUserInteger:sec forKey:@"taskIntervalSeconds"];
         [manager recordStage:[NSString stringWithFormat:@"总控 · 任务排队等待间隔已设置为 %ld 秒", (long)sec]];
         [[NSNotificationCenter defaultCenter] postNotificationName:@"AntForestGlobalStateChanged" object:manager];
-        [self dismissViewControllerAnimated:YES completion:nil];
+        [weakSelf dismissViewControllerAnimated:YES completion:nil];
     }] forControlEvents:UIControlEventTouchUpInside];
     [self.view addSubview:backButton]; [self.view addSubview:title]; [self.view addSubview:hint]; [self.view addSubview:slider]; [self.view addSubview:value]; [self.view addSubview:save];
     [NSLayoutConstraint activateConstraints:@[
@@ -1282,6 +1469,22 @@ static void installEarnEnergyCollector(id controller) {
         [slider.topAnchor constraintEqualToAnchor:value.bottomAnchor constant:20], [slider.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor constant:28], [slider.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor constant:-28],
         [save.topAnchor constraintEqualToAnchor:slider.bottomAnchor constant:24], [save.centerXAnchor constraintEqualToAnchor:self.view.centerXAnchor],
     ]];
+    [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(onAccountSwitched) name:@"AntForestAccountSwitched" object:nil];
+    [self onAccountSwitched];
+}
+- (void)viewWillAppear:(BOOL)animated {
+    [super viewWillAppear:animated];
+    [[AntForestManager sharedInstance] syncActiveUserIfNeeded];
+    [self onAccountSwitched];
+}
+- (void)dealloc { [[NSNotificationCenter defaultCenter] removeObserver:self]; }
+- (void)updateValueLabel {
+    self.valueLabel.text = [NSString stringWithFormat:@"%d 秒 / 任务", (int)lroundf(self.slider.value)];
+}
+- (void)onAccountSwitched {
+    NSInteger currentSec = MAX(3, MIN(60, (NSInteger)lround(AntForestManager.sharedInstance.taskIntervalSeconds ?: 8)));
+    self.slider.value = (float)currentSec;
+    [self updateValueLabel];
 }
 @end
 
@@ -1295,8 +1498,12 @@ static void installEarnEnergyCollector(id controller) {
 
     UIView *enabledCard = [[UIView alloc] init]; enabledCard.backgroundColor = UIColor.systemBackgroundColor; enabledCard.layer.cornerRadius = 16; enabledCard.translatesAutoresizingMaskIntoConstraints = NO;
     UILabel *enabledTitle = [[UILabel alloc] init]; enabledTitle.text = @"启用每日定时收取"; enabledTitle.font = [UIFont systemFontOfSize:16 weight:UIFontWeightSemibold]; enabledTitle.translatesAutoresizingMaskIntoConstraints = NO;
-    UILabel *enabledDetail = [[UILabel alloc] init]; enabledDetail.text = @"仅收取好友与自己的成熟能量"; enabledDetail.font = [UIFont systemFontOfSize:12]; enabledDetail.textColor = UIColor.secondaryLabelColor; enabledDetail.translatesAutoresizingMaskIntoConstraints = NO;
+    UILabel *enabledDetail = [[UILabel alloc] init]; enabledDetail.text = @"仅收取好友与自己的成熟能量"; enabledDetail.font = [UIFont systemFontOfSize:12]; enabledDetail.textColor = UIColor.secondaryLabelColor; enabledDetail.numberOfLines = 2; enabledDetail.translatesAutoresizingMaskIntoConstraints = NO;
     UISwitch *enabled = [[UISwitch alloc] init]; enabled.on = [AntForestManager sharedInstance].enableScheduledCollect; [enabled addTarget:self action:@selector(toggle:) forControlEvents:UIControlEventValueChanged]; enabled.translatesAutoresizingMaskIntoConstraints = NO;
+    [enabledTitle setContentCompressionResistancePriority:UILayoutPriorityDefaultLow forAxis:UILayoutConstraintAxisHorizontal];
+    [enabledDetail setContentCompressionResistancePriority:UILayoutPriorityDefaultLow forAxis:UILayoutConstraintAxisHorizontal];
+    [enabled setContentHuggingPriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
+    [enabled setContentCompressionResistancePriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
     self.enabledSwitch = enabled;
     [enabledCard addSubview:enabledTitle]; [enabledCard addSubview:enabledDetail]; [enabledCard addSubview:enabled];
 
@@ -1326,9 +1533,9 @@ static void installEarnEnergyCollector(id controller) {
     self.emptyLabel = [[UILabel alloc] init]; self.emptyLabel.text = @"尚未添加定时任务"; self.emptyLabel.font = [UIFont systemFontOfSize:14]; self.emptyLabel.textColor = UIColor.secondaryLabelColor; self.emptyLabel.textAlignment = NSTextAlignmentCenter; self.emptyLabel.translatesAutoresizingMaskIntoConstraints = NO;
     [self.view addSubview:enabledCard]; [self.view addSubview:addCard]; [self.view addSubview:sectionTitle]; [self.view addSubview:self.tableView]; [self.view addSubview:self.emptyLabel];
     [NSLayoutConstraint activateConstraints:@[
-        [enabledCard.topAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.topAnchor constant:16], [enabledCard.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor constant:16], [enabledCard.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor constant:-16], [enabledCard.heightAnchor constraintEqualToConstant:70],
-        [enabledTitle.topAnchor constraintEqualToAnchor:enabledCard.topAnchor constant:14], [enabledTitle.leadingAnchor constraintEqualToAnchor:enabledCard.leadingAnchor constant:16],
-        [enabledDetail.topAnchor constraintEqualToAnchor:enabledTitle.bottomAnchor constant:4], [enabledDetail.leadingAnchor constraintEqualToAnchor:enabledTitle.leadingAnchor],
+        [enabledCard.topAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.topAnchor constant:16], [enabledCard.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor constant:16], [enabledCard.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor constant:-16], [enabledCard.heightAnchor constraintGreaterThanOrEqualToConstant:70],
+        [enabledTitle.topAnchor constraintEqualToAnchor:enabledCard.topAnchor constant:14], [enabledTitle.leadingAnchor constraintEqualToAnchor:enabledCard.leadingAnchor constant:16], [enabledTitle.trailingAnchor constraintLessThanOrEqualToAnchor:enabled.leadingAnchor constant:-12],
+        [enabledDetail.topAnchor constraintEqualToAnchor:enabledTitle.bottomAnchor constant:4], [enabledDetail.leadingAnchor constraintEqualToAnchor:enabledTitle.leadingAnchor], [enabledDetail.trailingAnchor constraintLessThanOrEqualToAnchor:enabled.leadingAnchor constant:-12], [enabledDetail.bottomAnchor constraintLessThanOrEqualToAnchor:enabledCard.bottomAnchor constant:-14],
         [enabled.centerYAnchor constraintEqualToAnchor:enabledCard.centerYAnchor], [enabled.trailingAnchor constraintEqualToAnchor:enabledCard.trailingAnchor constant:-16],
         [addCard.topAnchor constraintEqualToAnchor:enabledCard.bottomAnchor constant:12], [addCard.leadingAnchor constraintEqualToAnchor:enabledCard.leadingAnchor], [addCard.trailingAnchor constraintEqualToAnchor:enabledCard.trailingAnchor], [addCard.heightAnchor constraintEqualToConstant:74],
         [addTitle.topAnchor constraintEqualToAnchor:addCard.topAnchor constant:12], [addTitle.leadingAnchor constraintEqualToAnchor:addCard.leadingAnchor constant:16],
@@ -1344,8 +1551,15 @@ static void installEarnEnergyCollector(id controller) {
     [self updateEmptyState];
 }
 
+- (void)viewWillAppear:(BOOL)animated {
+    [super viewWillAppear:animated];
+    [[AntForestManager sharedInstance] syncActiveUserIfNeeded];
+    [self onAccountSwitched];
+}
 - (void)dealloc { [[NSNotificationCenter defaultCenter] removeObserver:self]; }
 - (void)onAccountSwitched {
+    self.editingIndex = NSNotFound;
+    [self.saveButton setTitle:@"添加时间" forState:UIControlStateNormal];
     self.enabledSwitch.on = [AntForestManager sharedInstance].enableScheduledCollect;
     [self.tableView reloadData];
     [self updateEmptyState];
@@ -1516,8 +1730,17 @@ static void installEarnEnergyCollector(id controller) {
     [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(onAccountSwitched) name:@"AntForestAccountSwitched" object:nil];
 }
 
+- (void)viewWillAppear:(BOOL)animated {
+    [super viewWillAppear:animated];
+    [[AntForestManager sharedInstance] syncActiveUserIfNeeded];
+    [self onAccountSwitched];
+}
 - (void)dealloc { [[NSNotificationCenter defaultCenter] removeObserver:self]; }
-- (void)onAccountSwitched { [self.tableView reloadData]; }
+- (void)onAccountSwitched {
+    self.editingIndex = NSNotFound;
+    [self.saveButton setTitle:@"添加时间" forState:UIControlStateNormal];
+    [self.tableView reloadData];
+}
 - (void)close { [self.navigationController popViewControllerAnimated:YES]; }
 - (void)addTime {
     NSDateFormatter *formatter = [[NSDateFormatter alloc] init]; formatter.dateFormat = @"HH:mm";
@@ -1632,22 +1855,34 @@ static void installEarnEnergyCollector(id controller) {
     card1.translatesAutoresizingMaskIntoConstraints = NO;
     
     UILabel *launchLabel = [[UILabel alloc] init]; launchLabel.text = @"打开蚂蚁森林自动浇水"; launchLabel.font = [UIFont systemFontOfSize:15 weight:UIFontWeightSemibold]; launchLabel.translatesAutoresizingMaskIntoConstraints = NO;
-    UILabel *launchDetail = [[UILabel alloc] init]; launchDetail.text = @"进入森林首页时触发一次"; launchDetail.font = [UIFont systemFontOfSize:12]; launchDetail.textColor = UIColor.secondaryLabelColor; launchDetail.translatesAutoresizingMaskIntoConstraints = NO;
+    UILabel *launchDetail = [[UILabel alloc] init]; launchDetail.text = @"进入森林首页时触发一次"; launchDetail.font = [UIFont systemFontOfSize:12]; launchDetail.textColor = UIColor.secondaryLabelColor; launchDetail.numberOfLines = 2; launchDetail.translatesAutoresizingMaskIntoConstraints = NO;
     UISwitch *launchSwitch = [[UISwitch alloc] init]; launchSwitch.on = AntForestManager.sharedInstance.enableWaterOnLaunch; [launchSwitch addTarget:self action:@selector(toggleWaterOnLaunch:) forControlEvents:UIControlEventValueChanged]; launchSwitch.translatesAutoresizingMaskIntoConstraints = NO;
+    [launchLabel setContentCompressionResistancePriority:UILayoutPriorityDefaultLow forAxis:UILayoutConstraintAxisHorizontal];
+    [launchDetail setContentCompressionResistancePriority:UILayoutPriorityDefaultLow forAxis:UILayoutConstraintAxisHorizontal];
+    [launchSwitch setContentHuggingPriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
+    [launchSwitch setContentCompressionResistancePriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
     self.launchSwitch = launchSwitch;
     
     UIView *div1 = [[UIView alloc] init]; div1.backgroundColor = UIColor.systemGray5Color; div1.translatesAutoresizingMaskIntoConstraints = NO;
     
     UILabel *autoLabel = [[UILabel alloc] init]; autoLabel.text = @"启用定时自动浇水"; autoLabel.font = [UIFont systemFontOfSize:15 weight:UIFontWeightSemibold]; autoLabel.translatesAutoresizingMaskIntoConstraints = NO;
-    UILabel *autoDetail = [[UILabel alloc] init]; autoDetail.text = @"按设定时刻在后台定时浇水"; autoDetail.font = [UIFont systemFontOfSize:12]; autoDetail.textColor = UIColor.secondaryLabelColor; autoDetail.translatesAutoresizingMaskIntoConstraints = NO;
+    UILabel *autoDetail = [[UILabel alloc] init]; autoDetail.text = @"按设定时刻在后台定时浇水"; autoDetail.font = [UIFont systemFontOfSize:12]; autoDetail.textColor = UIColor.secondaryLabelColor; autoDetail.numberOfLines = 2; autoDetail.translatesAutoresizingMaskIntoConstraints = NO;
     UISwitch *autoSwitch = [[UISwitch alloc] init]; autoSwitch.on = AntForestManager.sharedInstance.enableAutoWater; [autoSwitch addTarget:self action:@selector(toggleAutoWater:) forControlEvents:UIControlEventValueChanged]; autoSwitch.translatesAutoresizingMaskIntoConstraints = NO;
+    [autoLabel setContentCompressionResistancePriority:UILayoutPriorityDefaultLow forAxis:UILayoutConstraintAxisHorizontal];
+    [autoDetail setContentCompressionResistancePriority:UILayoutPriorityDefaultLow forAxis:UILayoutConstraintAxisHorizontal];
+    [autoSwitch setContentHuggingPriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
+    [autoSwitch setContentCompressionResistancePriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
     self.autoSwitch = autoSwitch;
     
     UIView *div1b = [[UIView alloc] init]; div1b.backgroundColor = UIColor.systemGray5Color; div1b.translatesAutoresizingMaskIntoConstraints = NO;
     
     UILabel *remindLabel = [[UILabel alloc] init]; remindLabel.text = @"提醒对方来收"; remindLabel.font = [UIFont systemFontOfSize:15 weight:UIFontWeightSemibold]; remindLabel.translatesAutoresizingMaskIntoConstraints = NO;
-    UILabel *remindDetail = [[UILabel alloc] init]; remindDetail.text = @"浇水后发送支付宝聊天提醒消息（sendChat=Y）"; remindDetail.font = [UIFont systemFontOfSize:12]; remindDetail.textColor = UIColor.secondaryLabelColor; remindDetail.translatesAutoresizingMaskIntoConstraints = NO;
+    UILabel *remindDetail = [[UILabel alloc] init]; remindDetail.text = @"浇水后发送聊天提醒（sendChat=Y）"; remindDetail.font = [UIFont systemFontOfSize:12]; remindDetail.textColor = UIColor.secondaryLabelColor; remindDetail.numberOfLines = 2; remindDetail.translatesAutoresizingMaskIntoConstraints = NO;
     UISwitch *remindSwitch = [[UISwitch alloc] init]; remindSwitch.on = AntForestManager.sharedInstance.waterReminderEnabled; [remindSwitch addTarget:self action:@selector(toggleReminder:) forControlEvents:UIControlEventValueChanged]; remindSwitch.translatesAutoresizingMaskIntoConstraints = NO;
+    [remindLabel setContentCompressionResistancePriority:UILayoutPriorityDefaultLow forAxis:UILayoutConstraintAxisHorizontal];
+    [remindDetail setContentCompressionResistancePriority:UILayoutPriorityDefaultLow forAxis:UILayoutConstraintAxisHorizontal];
+    [remindSwitch setContentHuggingPriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
+    [remindSwitch setContentCompressionResistancePriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
     self.remindSwitch = remindSwitch;
     
     [card1 addSubview:launchLabel]; [card1 addSubview:launchDetail]; [card1 addSubview:launchSwitch];
@@ -1696,8 +1931,10 @@ static void installEarnEnergyCollector(id controller) {
         
         [launchLabel.topAnchor constraintEqualToAnchor:card1.topAnchor constant:12],
         [launchLabel.leadingAnchor constraintEqualToAnchor:card1.leadingAnchor constant:16],
+        [launchLabel.trailingAnchor constraintLessThanOrEqualToAnchor:launchSwitch.leadingAnchor constant:-12],
         [launchDetail.topAnchor constraintEqualToAnchor:launchLabel.bottomAnchor constant:3],
         [launchDetail.leadingAnchor constraintEqualToAnchor:launchLabel.leadingAnchor],
+        [launchDetail.trailingAnchor constraintLessThanOrEqualToAnchor:launchSwitch.leadingAnchor constant:-12],
         [launchSwitch.centerYAnchor constraintEqualToAnchor:launchLabel.bottomAnchor constant:1],
         [launchSwitch.trailingAnchor constraintEqualToAnchor:card1.trailingAnchor constant:-16],
         
@@ -1708,8 +1945,10 @@ static void installEarnEnergyCollector(id controller) {
         
         [autoLabel.topAnchor constraintEqualToAnchor:div1.bottomAnchor constant:10],
         [autoLabel.leadingAnchor constraintEqualToAnchor:card1.leadingAnchor constant:16],
+        [autoLabel.trailingAnchor constraintLessThanOrEqualToAnchor:autoSwitch.leadingAnchor constant:-12],
         [autoDetail.topAnchor constraintEqualToAnchor:autoLabel.bottomAnchor constant:3],
         [autoDetail.leadingAnchor constraintEqualToAnchor:autoLabel.leadingAnchor],
+        [autoDetail.trailingAnchor constraintLessThanOrEqualToAnchor:autoSwitch.leadingAnchor constant:-12],
         [autoSwitch.centerYAnchor constraintEqualToAnchor:autoLabel.bottomAnchor constant:1],
         [autoSwitch.trailingAnchor constraintEqualToAnchor:card1.trailingAnchor constant:-16],
         
@@ -1720,8 +1959,10 @@ static void installEarnEnergyCollector(id controller) {
         
         [remindLabel.topAnchor constraintEqualToAnchor:div1b.bottomAnchor constant:10],
         [remindLabel.leadingAnchor constraintEqualToAnchor:card1.leadingAnchor constant:16],
+        [remindLabel.trailingAnchor constraintLessThanOrEqualToAnchor:remindSwitch.leadingAnchor constant:-12],
         [remindDetail.topAnchor constraintEqualToAnchor:remindLabel.bottomAnchor constant:3],
         [remindDetail.leadingAnchor constraintEqualToAnchor:remindLabel.leadingAnchor],
+        [remindDetail.trailingAnchor constraintLessThanOrEqualToAnchor:remindSwitch.leadingAnchor constant:-12],
         [remindSwitch.centerYAnchor constraintEqualToAnchor:remindLabel.bottomAnchor constant:1],
         [remindSwitch.trailingAnchor constraintEqualToAnchor:card1.trailingAnchor constant:-16],
         
@@ -1844,23 +2085,45 @@ static void portConfigureFriendPickerCell(UITableViewCell *cell, NSString *uid, 
     cell.imageView.image = portFriendAvatarPlaceholder();
 }
 
+static void portTriggerFriendListRefresh(UIViewController *controller) {
+    NSString *errMsg = nil;
+    BOOL started = [AntForestManager.sharedInstance requestRefreshFriendListWithError:&errMsg];
+    if (!started && controller) {
+        UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"无法刷新好友列表"
+                                                                       message:errMsg ?: @"请先进入当前账号的蚂蚁森林首页后再点击刷新。"
+                                                                preferredStyle:UIAlertControllerStyleAlert];
+        [alert addAction:[UIAlertAction actionWithTitle:@"知道了" style:UIAlertActionStyleDefault handler:nil]];
+        [controller presentViewController:alert animated:YES completion:nil];
+    }
+}
+
 static NSArray<NSString *> *portSortedFriendIdsForSelection(NSArray<NSString *> *selectedIds, BOOL includeRankOrder) {
     AntForestManager *manager = AntForestManager.sharedInstance;
     NSMutableSet<NSString *> *candidateSet = [NSMutableSet set];
-    for (NSString *uid in manager.friendsRank.allKeys) {
-        if (uid.length && ![uid isEqualToString:manager.myUserId]) [candidateSet addObject:uid];
+    NSDictionary *rankSnap = nil;
+    NSDictionary *nameSnap = nil;
+    @synchronized (manager) {
+        rankSnap = [manager.friendsRank copy] ?: @{};
+        nameSnap = [manager.friendsName copy] ?: @{};
     }
-    for (NSString *uid in manager.friendsName.allKeys) {
-        if (uid.length && ![uid isEqualToString:manager.myUserId]) [candidateSet addObject:uid];
+    NSString *myUid = manager.myUserId;
+    if (rankSnap.count > 0) {
+        for (NSString *uid in rankSnap.allKeys) {
+            if (uid.length && ![uid isEqualToString:myUid]) [candidateSet addObject:uid];
+        }
+    } else {
+        for (NSString *uid in nameSnap.allKeys) {
+            if (uid.length && ![uid isEqualToString:myUid]) [candidateSet addObject:uid];
+        }
     }
     for (NSString *uid in selectedIds) {
-        if (uid.length && ![uid isEqualToString:manager.myUserId]) [candidateSet addObject:uid];
+        if (uid.length && ![uid isEqualToString:myUid]) [candidateSet addObject:uid];
     }
     NSMutableArray<NSString *> *ids = [NSMutableArray array];
     for (NSString *uid in candidateSet) {
         NSString *name = [manager friendDisplayNameForUser:uid];
         BOOL hasRealName = (name.length > 0 && ![name isEqualToString:@"好友"] && ![name isEqualToString:uid]);
-        if (hasRealName || [selectedIds containsObject:uid] || [manager.friendsRank objectForKey:uid] != nil) {
+        if (hasRealName || [selectedIds containsObject:uid] || [rankSnap objectForKey:uid] != nil) {
             [ids addObject:uid];
         }
     }
@@ -1874,8 +2137,8 @@ static NSArray<NSString *> *portSortedFriendIdsForSelection(NSArray<NSString *> 
         BOOL realB = (nameB.length > 0 && ![nameB isEqualToString:@"好友"]);
         if (realA != realB) return realA ? NSOrderedAscending : NSOrderedDescending;
         if (includeRankOrder) {
-            NSInteger rA = manager.friendsRank[a] ? [manager.friendsRank[a] integerValue] : NSIntegerMax;
-            NSInteger rB = manager.friendsRank[b] ? [manager.friendsRank[b] integerValue] : NSIntegerMax;
+            NSInteger rA = rankSnap[a] ? [rankSnap[a] integerValue] : NSIntegerMax;
+            NSInteger rB = rankSnap[b] ? [rankSnap[b] integerValue] : NSIntegerMax;
             if (rA != rB) return rA < rB ? NSOrderedAscending : NSOrderedDescending;
         }
         return [nameA localizedCompare:nameB];
@@ -1883,7 +2146,12 @@ static NSArray<NSString *> *portSortedFriendIdsForSelection(NSArray<NSString *> 
     return ids;
 }
 
-- (void)viewWillAppear:(BOOL)animated { [super viewWillAppear:animated]; [self reloadFriends]; [AntForestManager.sharedInstance ensureFriendProfilesLoaded]; }
+- (void)viewWillAppear:(BOOL)animated {
+    [super viewWillAppear:animated];
+    [AntForestManager.sharedInstance syncActiveUserIfNeeded];
+    [self onAccountSwitched];
+    [AntForestManager.sharedInstance ensureFriendProfilesLoaded];
+}
 - (void)reloadFriends {
     AntForestManager *manager = AntForestManager.sharedInstance;
     self.friendIds = portSortedFriendIdsForSelection(manager.waterFriendIds, YES);
@@ -1907,7 +2175,7 @@ static NSArray<NSString *> *portSortedFriendIdsForSelection(NSArray<NSString *> 
     self.amountControl.selectedSegmentIndex = MAX(0, MIN(3, m.waterEnergyId - 39));
     [self reloadFriends];
 }
-- (void)refreshFriends { [AntForestManager.sharedInstance refreshWaterFriends]; }
+- (void)refreshFriends { portTriggerFriendListRefresh(self); }
 - (void)toggleWaterOnLaunch:(UISwitch *)sender { AntForestManager *m = AntForestManager.sharedInstance; m.enableWaterOnLaunch = sender.on; [m setUserBool:sender.on forKey:@"enableWaterOnLaunch"]; [m recordStage:[NSString stringWithFormat:@"收取 · 打开蚂蚁森林自动浇水已%@", sender.on ? @"开启" : @"关闭"]]; }
 - (void)toggleAutoWater:(UISwitch *)sender { AntForestManager *m = AntForestManager.sharedInstance; m.enableAutoWater = sender.on; [m setUserBool:sender.on forKey:@"enableAutoWater"]; if (sender.on && m.enableGlobalAutomation) [m startScheduledWaterTimer]; else { [m.scheduledWaterTimer invalidate]; m.scheduledWaterTimer = nil; } }
 - (void)changeAmount:(UISegmentedControl *)sender { AntForestManager *m = AntForestManager.sharedInstance; m.waterEnergyId = 39 + sender.selectedSegmentIndex; [m setUserInteger:m.waterEnergyId forKey:@"waterEnergyId"]; }
@@ -2020,7 +2288,12 @@ static void portLayoutTableHeaderTip(UITableView *tableView) {
     [super viewDidLayoutSubviews];
     portLayoutTableHeaderTip(self.tableView);
 }
-- (void)viewWillAppear:(BOOL)animated { [super viewWillAppear:animated]; [self reloadFriends]; [AntForestManager.sharedInstance ensureFriendProfilesLoaded]; }
+- (void)viewWillAppear:(BOOL)animated {
+    [super viewWillAppear:animated];
+    [AntForestManager.sharedInstance syncActiveUserIfNeeded];
+    [self reloadFriends];
+    [AntForestManager.sharedInstance ensureFriendProfilesLoaded];
+}
 - (void)dealloc { [NSNotificationCenter.defaultCenter removeObserver:self]; }
 - (void)reloadFriends {
     AntForestManager *manager = AntForestManager.sharedInstance;
@@ -2036,7 +2309,7 @@ static void portLayoutTableHeaderTip(UITableView *tableView) {
     }]] : self.friendIds;
     [self.tableView reloadData];
 }
-- (void)refreshFriends { [AntForestManager.sharedInstance refreshWaterFriends]; }
+- (void)refreshFriends { portTriggerFriendListRefresh(self); }
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView { return 1; }
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section { return self.filteredFriendIds.count; }
 - (CGFloat)tableView:(UITableView *)tableView heightForRowAtIndexPath:(NSIndexPath *)indexPath { return 50; }
@@ -2124,6 +2397,10 @@ static void portLayoutTableHeaderTip(UITableView *tableView) {
     hireSwitch.on = AntForestManager.sharedInstance.enableManorHire;
     [hireSwitch addTarget:self action:@selector(toggleEnableManorHire:) forControlEvents:UIControlEventValueChanged];
     hireSwitch.translatesAutoresizingMaskIntoConstraints = NO;
+    [hireLabel setContentCompressionResistancePriority:UILayoutPriorityDefaultLow forAxis:UILayoutConstraintAxisHorizontal];
+    [hireDetail setContentCompressionResistancePriority:UILayoutPriorityDefaultLow forAxis:UILayoutConstraintAxisHorizontal];
+    [hireSwitch setContentHuggingPriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
+    [hireSwitch setContentCompressionResistancePriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
     self.hireSwitch = hireSwitch;
     
     [card1 addSubview:hireLabel];
@@ -2198,7 +2475,12 @@ static void portLayoutTableHeaderTip(UITableView *tableView) {
         }
     }
 }
-- (void)viewWillAppear:(BOOL)animated { [super viewWillAppear:animated]; [self reloadFriends]; [AntForestManager.sharedInstance ensureFriendProfilesLoaded]; }
+- (void)viewWillAppear:(BOOL)animated {
+    [super viewWillAppear:animated];
+    [AntForestManager.sharedInstance syncActiveUserIfNeeded];
+    [self reloadFriends];
+    [AntForestManager.sharedInstance ensureFriendProfilesLoaded];
+}
 - (void)dealloc { [NSNotificationCenter.defaultCenter removeObserver:self]; }
 - (void)reloadFriends {
     AntForestManager *manager = AntForestManager.sharedInstance;
@@ -2217,7 +2499,7 @@ static void portLayoutTableHeaderTip(UITableView *tableView) {
     }]] : self.friendIds;
     [self.tableView reloadData];
 }
-- (void)refreshFriends { [AntForestManager.sharedInstance refreshWaterFriends]; }
+- (void)refreshFriends { portTriggerFriendListRefresh(self); }
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView { return 1; }
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section { return self.filteredFriendIds.count; }
 - (CGFloat)tableView:(UITableView *)tableView heightForRowAtIndexPath:(NSIndexPath *)indexPath { return 50; }
@@ -2267,9 +2549,15 @@ static void portLayoutTableHeaderTip(UITableView *tableView) {
     
     UIView *card = [[UIView alloc] init]; card.backgroundColor = UIColor.systemBackgroundColor; card.layer.cornerRadius = 16; card.translatesAutoresizingMaskIntoConstraints = NO;
     UILabel *enabledTitle = [[UILabel alloc] init]; enabledTitle.text = @"启用步数模拟"; enabledTitle.font = [UIFont systemFontOfSize:16 weight:UIFontWeightSemibold]; enabledTitle.translatesAutoresizingMaskIntoConstraints = NO;
-    UILabel *enabledDetail = [[UILabel alloc] init]; enabledDetail.font = [UIFont systemFontOfSize:12]; enabledDetail.textColor = UIColor.secondaryLabelColor; enabledDetail.numberOfLines = 0; enabledDetail.translatesAutoresizingMaskIntoConstraints = NO;
+    UILabel *enabledDetail = [[UILabel alloc] init]; enabledDetail.font = [UIFont systemFontOfSize:12]; enabledDetail.textColor = UIColor.secondaryLabelColor; enabledDetail.numberOfLines = 2; enabledDetail.lineBreakMode = NSLineBreakByWordWrapping; enabledDetail.translatesAutoresizingMaskIntoConstraints = NO;
     self.enabledDetailLabel = enabledDetail;
     self.enabledSwitch = [[UISwitch alloc] init]; self.enabledSwitch.on = simulator.enabled; self.enabledSwitch.translatesAutoresizingMaskIntoConstraints = NO;
+    [enabledTitle setContentHuggingPriority:UILayoutPriorityDefaultLow forAxis:UILayoutConstraintAxisHorizontal];
+    [enabledTitle setContentCompressionResistancePriority:UILayoutPriorityDefaultLow forAxis:UILayoutConstraintAxisHorizontal];
+    [enabledDetail setContentHuggingPriority:UILayoutPriorityDefaultLow forAxis:UILayoutConstraintAxisHorizontal];
+    [enabledDetail setContentCompressionResistancePriority:UILayoutPriorityDefaultLow forAxis:UILayoutConstraintAxisHorizontal];
+    [self.enabledSwitch setContentHuggingPriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
+    [self.enabledSwitch setContentCompressionResistancePriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
     [self.enabledSwitch addTarget:self action:@selector(toggleEnabled:) forControlEvents:UIControlEventValueChanged];
     
     UIView *rangeCard = [[UIView alloc] init]; rangeCard.backgroundColor = UIColor.systemBackgroundColor; rangeCard.layer.cornerRadius = 16; rangeCard.translatesAutoresizingMaskIntoConstraints = NO;
@@ -2285,10 +2573,12 @@ static void portLayoutTableHeaderTip(UITableView *tableView) {
     UILabel *modeTitle = [[UILabel alloc] init]; modeTitle.text = @"生成方式"; modeTitle.font = [UIFont systemFontOfSize:16 weight:UIFontWeightSemibold]; modeTitle.translatesAutoresizingMaskIntoConstraints = NO;
     self.modeControl = [[UISegmentedControl alloc] initWithItems:@[@"日稳定", @"每次随机"]]; self.modeControl.selectedSegmentIndex = simulator.mode; self.modeControl.translatesAutoresizingMaskIntoConstraints = NO;
     UILabel *hint = [[UILabel alloc] init]; hint.text = @"日稳定：同一天读数一致；每次随机：每次读取实时变动。"; hint.font = [UIFont systemFontOfSize:12]; hint.textColor = UIColor.secondaryLabelColor; hint.numberOfLines = 0; hint.translatesAutoresizingMaskIntoConstraints = NO;
+    [hint setContentCompressionResistancePriority:UILayoutPriorityDefaultLow forAxis:UILayoutConstraintAxisHorizontal];
     
     UIView *modeDiv = [[UIView alloc] init]; modeDiv.backgroundColor = UIColor.systemGray5Color; modeDiv.translatesAutoresizingMaskIntoConstraints = NO;
     
     self.statusLabel = [[UILabel alloc] init]; self.statusLabel.font = [UIFont systemFontOfSize:12]; self.statusLabel.textColor = UIColor.secondaryLabelColor; self.statusLabel.numberOfLines = 0; self.statusLabel.translatesAutoresizingMaskIntoConstraints = NO;
+    [self.statusLabel setContentCompressionResistancePriority:UILayoutPriorityDefaultLow forAxis:UILayoutConstraintAxisHorizontal];
     [self refreshStatus];
     
     UIButton *save = [UIButton buttonWithType:UIButtonTypeSystem];
@@ -2310,9 +2600,11 @@ static void portLayoutTableHeaderTip(UITableView *tableView) {
     
     [NSLayoutConstraint activateConstraints:@[
         [card.topAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.topAnchor constant:16], [card.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor constant:16], [card.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor constant:-16], [card.heightAnchor constraintGreaterThanOrEqualToConstant:70],
-        [enabledTitle.topAnchor constraintEqualToAnchor:card.topAnchor constant:14], [enabledTitle.leadingAnchor constraintEqualToAnchor:card.leadingAnchor constant:16], [enabledTitle.trailingAnchor constraintLessThanOrEqualToAnchor:self.enabledSwitch.leadingAnchor constant:-12], [enabledDetail.topAnchor constraintEqualToAnchor:enabledTitle.bottomAnchor constant:4], [enabledDetail.leadingAnchor constraintEqualToAnchor:enabledTitle.leadingAnchor], [enabledDetail.trailingAnchor constraintLessThanOrEqualToAnchor:self.enabledSwitch.leadingAnchor constant:-12], [enabledDetail.bottomAnchor constraintEqualToAnchor:card.bottomAnchor constant:-14], [self.enabledSwitch.centerYAnchor constraintEqualToAnchor:card.centerYAnchor], [self.enabledSwitch.trailingAnchor constraintEqualToAnchor:card.trailingAnchor constant:-16],
+        [self.enabledSwitch.centerYAnchor constraintEqualToAnchor:card.centerYAnchor], [self.enabledSwitch.trailingAnchor constraintEqualToAnchor:card.trailingAnchor constant:-16],
+        [enabledTitle.topAnchor constraintEqualToAnchor:card.topAnchor constant:14], [enabledTitle.leadingAnchor constraintEqualToAnchor:card.leadingAnchor constant:16], [enabledTitle.trailingAnchor constraintEqualToAnchor:self.enabledSwitch.leadingAnchor constant:-12],
+        [enabledDetail.topAnchor constraintEqualToAnchor:enabledTitle.bottomAnchor constant:4], [enabledDetail.leadingAnchor constraintEqualToAnchor:enabledTitle.leadingAnchor], [enabledDetail.trailingAnchor constraintEqualToAnchor:self.enabledSwitch.leadingAnchor constant:-12], [enabledDetail.bottomAnchor constraintEqualToAnchor:card.bottomAnchor constant:-14],
         
-        [rangeCard.topAnchor constraintEqualToAnchor:card.bottomAnchor constant:12], [rangeCard.leadingAnchor constraintEqualToAnchor:card.leadingAnchor], [rangeCard.trailingAnchor constraintEqualToAnchor:card.trailingAnchor],
+        [rangeCard.topAnchor constraintEqualToAnchor:card.bottomAnchor constant:12], [rangeCard.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor constant:16], [rangeCard.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor constant:-16],
         [rangeTitle.topAnchor constraintEqualToAnchor:rangeCard.topAnchor constant:14], [rangeTitle.leadingAnchor constraintEqualToAnchor:rangeCard.leadingAnchor constant:16], [range.topAnchor constraintEqualToAnchor:rangeTitle.bottomAnchor constant:10], [range.leadingAnchor constraintEqualToAnchor:rangeCard.leadingAnchor constant:16],
         
         [rangeDiv.topAnchor constraintEqualToAnchor:range.bottomAnchor constant:14], [rangeDiv.leadingAnchor constraintEqualToAnchor:rangeCard.leadingAnchor constant:16], [rangeDiv.trailingAnchor constraintEqualToAnchor:rangeCard.trailingAnchor constant:-16], [rangeDiv.heightAnchor constraintEqualToConstant:1],
@@ -2331,6 +2623,11 @@ static void portLayoutTableHeaderTip(UITableView *tableView) {
     [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(refreshStatus) name:@"AntForestGlobalStateChanged" object:nil];
 }
 
+- (void)viewWillAppear:(BOOL)animated {
+    [super viewWillAppear:animated];
+    [[AntForestManager sharedInstance] syncActiveUserIfNeeded];
+    [self onAccountSwitched];
+}
 - (void)dealloc { [[NSNotificationCenter defaultCenter] removeObserver:self]; }
 - (void)onAccountSwitched {
     AFStepSimulator *simulator = AFStepSimulator.shared;
@@ -2350,12 +2647,12 @@ static void portLayoutTableHeaderTip(UITableView *tableView) {
     BOOL globalOn = AntForestManager.sharedInstance.enableGlobalAutomation;
     if (!globalOn) {
         self.enabledDetailLabel.text = simulator.enabled
-            ? @"自动化总开关已关闭，步数模拟当前全局关闭并恢复真实步数"
-            : @"受自动化总开关统一控制；关闭后立即恢复支付宝读取到的真实步数";
+            ? @"总开关已关，当前恢复真实步数"
+            : @"随总开关生效，关闭即恢复真实步数";
         self.enabledDetailLabel.textColor = simulator.enabled ? UIColor.systemOrangeColor : UIColor.secondaryLabelColor;
-        self.statusLabel.text = [NSString stringWithFormat:@"当前状态：已关闭（自动化总开关关闭，步数模拟全局关闭）\nHook 状态：%@", simulator.hookStatusText];
+        self.statusLabel.text = [NSString stringWithFormat:@"当前状态：已关闭（总开关关闭，步数模拟全局关闭）\nHook 状态：%@", simulator.hookStatusText];
     } else {
-        self.enabledDetailLabel.text = @"受自动化总开关统一控制；关闭后立即恢复支付宝读取到的真实步数";
+        self.enabledDetailLabel.text = @"随总开关生效，关闭即恢复真实步数";
         self.enabledDetailLabel.textColor = UIColor.secondaryLabelColor;
         NSString *stateText = simulator.enabled
             ? [NSString stringWithFormat:@"生效中（%ld ~ %ld 步）", (long)simulator.minStep, (long)simulator.maxStep]
@@ -2426,7 +2723,7 @@ static void portLayoutTableHeaderTip(UITableView *tableView) {
     badgeIcon.translatesAutoresizingMaskIntoConstraints = NO;
 
     UILabel *verTitle = [[UILabel alloc] init];
-    verTitle.text = @"AntForestPort v3.3.3";
+    verTitle.text = @"AntForestPort v3.3.5";
     verTitle.font = [UIFont systemFontOfSize:18 weight:UIFontWeightBold];
     verTitle.textColor = [UIColor colorWithRed:0.07 green:0.31 blue:0.18 alpha:1.0];
     verTitle.translatesAutoresizingMaskIntoConstraints = NO;
@@ -2457,12 +2754,29 @@ static void portLayoutTableHeaderTip(UITableView *tableView) {
 
     NSArray<NSDictionary *> *sections = @[
         @{
+            @"title": @"多账号切号全量同步与好友列表刷新修复",
+            @"icon": @"person.2.circle.fill",
+            @"items": @[
+                @"【支付宝原生账号主动探测】新增支付宝当前登录账号原生安全探测与登录切号监听，切号后无需先进入森林，打开任意控制面板或进入庄园/农场即可即时切换至当前账号档案。",
+                @"【好友列表全量替换刷新与残留清理】修复浇水/能量雨/庄园雇佣面板切号后残留上一账号好友且刷新删不掉的问题；手动点「刷新」自动翻页拉齐当前账号好友总榜并全量覆盖缓存、清除非当前账号残留好友与失效勾选，未绑定森林桥接时给出明确提示。",
+                @"【全面板切号同步补齐】补齐后台循环间隔、任务排队间隔等全部 10 个有状态控制面板的切号通知监听与页面出现同步，杜绝跨账号异步缓存污染。"
+            ]
+        },
+        @{
+            @"title": @"界面布局修复与交互优化",
+            @"icon": @"wrench.and.screwdriver.fill",
+            @"items": @[
+                @"【步数模拟子开关防溢出】精简开关说明文案并锁定右侧开关优先级与边界约束，修复长文案将步数模拟子开关顶出屏幕外导致无法触控的问题。",
+                @"【全面板开关行布局加固】重构主面板开关行约束并补齐定时收取、好友浇水、庄园雇佣与设置页的右边界与压缩优先级，确保任意机型下所有开关位置稳定可点击。"
+            ]
+        },
+        @{
             @"title": @"核心总控与步数模拟联动",
             @"icon": @"star.fill",
             @"items": @[
-                @"【全局自动化总开关（含步数模拟）】新增默认关闭的全局总开关，统一控制全部自动任务与步数模拟；总开关关闭时自动停止所有排队/定时任务并全局关闭步数模拟、立即恢复真实步数（保留各子开关与区间配置）。",
+                @"【全局自动化总开关（含步数模拟）】默认关闭的全局总开关，统一控制全部自动任务与步数模拟；总开关关闭时自动停止所有排队/定时任务并全局关闭步数模拟、立即恢复真实步数（保留各子开关与区间配置）。",
                 @"【运行时 H5 探针抓包（严格互斥）】无需重新编译，仅在自动化总开关关闭时可启用按需 H5/DTRPC 抓包，开启总开关时自动关闭探针防止脚本请求污染抓包数据。",
-                @"【好友浇水球独立开关】新增「收取好友浇水能量」独立开关（默认关闭），与常规自动收取好友成熟能量彻底分离。"
+                @"【好友浇水球独立开关】「收取好友浇水能量」独立开关（默认关闭），与常规自动收取好友成熟能量彻底分离。"
             ]
         },
         @{
@@ -2471,13 +2785,6 @@ static void portLayoutTableHeaderTip(UITableView *tableView) {
             @"items": @[
                 @"【多账号配置与数据隔离】所有开关、名单、步数模拟配置、统计与日志按支付宝 UID 独立存储，切号即时重置运行态并作废旧延迟任务，老版本升级自动完成安全迁移。",
                 @"【严格单轨串行调度器】统一协调森林收取、浇水与全部日常子模块按单轨顺序执行，支持 3～60 秒自定义任务排队等待间隔，与三级智能后台调度、独立风控冷却无缝协同。"
-            ]
-        },
-        @{
-            @"title": @"继承 v3.3.2 全部核心能力",
-            @"icon": @"wrench.and.screwdriver.fill",
-            @"items": @[
-                @"【全链路自动任务】完整保留金豆夺宝联动抽抽乐、收取节奏三档（安全/均衡/极速）、森林与庄园独立风控冷却及手动解除、神奇物种 V2 刮刮卡、神奇海洋持续监控与芭芭农场真后台优化。"
             ]
         }
     ];
@@ -2685,6 +2992,8 @@ static void portLayoutTableHeaderTip(UITableView *tableView) {
     self.stepSimulatorButton = step;
     [self updateStepSimulatorButtonDetail];
     UIButton *water = [self settingsButtonWithTitle:@"好友浇水设置" detail:@"选择好友、克数与定时任务" icon:@"drop.fill" action:@selector(showWater)];
+    self.waterButton = water;
+    [self updateWaterButtonDetail];
     UIButton *collectWatering = [self settingsButtonWithTitle:@"收取好友浇水能量" detail:@"单独收取好友浇水赠送的能量球（默认关闭，与自动窃取好友能量分开）" icon:@"drop" action:nil];
     UISwitch *collectWateringSwitch = [[UISwitch alloc] init]; collectWateringSwitch.on = AntForestManager.sharedInstance.enableCollectWateringBubbles; collectWateringSwitch.translatesAutoresizingMaskIntoConstraints = NO; [collectWateringSwitch addTarget:self action:@selector(toggleCollectWateringBubbles:) forControlEvents:UIControlEventValueChanged]; [collectWatering addSubview:collectWateringSwitch]; self.collectWateringSwitch = collectWateringSwitch;
     NSUInteger rainGrantCount = AntForestManager.sharedInstance.energyRainGrantFriends.count;
@@ -2816,6 +3125,7 @@ static void portLayoutTableHeaderTip(UITableView *tableView) {
     self.patrolNewSwitch.on = m.enableAutoPatrolNew;
     self.ecoLifeSwitch.on = m.enableAutoEcoLife;
     [self updateStepSimulatorButtonDetail];
+    [self updateWaterButtonDetail];
     [self updateRewardButtonDetail];
     if (self.rainGrantButton) {
         UILabel *detailLabel = (UILabel *)[self.rainGrantButton viewWithTag:1002];
@@ -2840,8 +3150,10 @@ static void portLayoutTableHeaderTip(UITableView *tableView) {
 - (UIButton *)settingsButtonWithTitle:(NSString *)title detail:(NSString *)detail icon:(NSString *)icon action:(SEL)action {
     UIButton *button = [UIButton buttonWithType:UIButtonTypeSystem]; button.backgroundColor = UIColor.systemBackgroundColor; button.layer.cornerRadius = 16; button.contentHorizontalAlignment = UIControlContentHorizontalAlignmentLeft; button.translatesAutoresizingMaskIntoConstraints = NO; if (action) [button addTarget:self action:action forControlEvents:UIControlEventTouchUpInside];
     UIImageView *image = [[UIImageView alloc] initWithImage:[UIImage systemImageNamed:icon]]; image.tintColor = [UIColor colorWithRed:0.07 green:0.31 blue:0.18 alpha:1.0]; image.translatesAutoresizingMaskIntoConstraints = NO;
-    UILabel *titleLabel = [[UILabel alloc] init]; titleLabel.text = title; titleLabel.font = [UIFont systemFontOfSize:16 weight:UIFontWeightSemibold]; titleLabel.textColor = UIColor.labelColor; titleLabel.translatesAutoresizingMaskIntoConstraints = NO;
+    UILabel *titleLabel = [[UILabel alloc] init]; titleLabel.text = title; titleLabel.font = [UIFont systemFontOfSize:16 weight:UIFontWeightSemibold]; titleLabel.textColor = UIColor.labelColor; titleLabel.lineBreakMode = NSLineBreakByTruncatingTail; titleLabel.translatesAutoresizingMaskIntoConstraints = NO;
+    [titleLabel setContentCompressionResistancePriority:UILayoutPriorityDefaultLow forAxis:UILayoutConstraintAxisHorizontal];
     UILabel *detailLabel = [[UILabel alloc] init]; detailLabel.text = detail; detailLabel.font = [UIFont systemFontOfSize:11]; detailLabel.textColor = UIColor.secondaryLabelColor; detailLabel.translatesAutoresizingMaskIntoConstraints = NO;
+    [detailLabel setContentCompressionResistancePriority:UILayoutPriorityDefaultLow forAxis:UILayoutConstraintAxisHorizontal];
     detailLabel.tag = 1002;
     detailLabel.numberOfLines = 2;
     detailLabel.adjustsFontSizeToFitWidth = YES;
@@ -2861,27 +3173,16 @@ static void portLayoutTableHeaderTip(UITableView *tableView) {
 
 - (void)viewWillAppear:(BOOL)animated {
     [super viewWillAppear:animated];
-    [self updateRiskCooldownButtonAppearance];
-    [self updateStepSimulatorButtonDetail];
-    if (self.rainGrantButton) {
-        UILabel *detailLabel = (UILabel *)[self.rainGrantButton viewWithTag:1002];
-        if (detailLabel) {
-            NSUInteger rainGrantCount = AntForestManager.sharedInstance.energyRainGrantFriends.count;
-            detailLabel.text = [NSString stringWithFormat:@"已选 %lu 位好友；森林首页后台满分收能量雨，仅向已选好友赠送以获第 2 场（未选不送）", (unsigned long)rainGrantCount];
-        }
-    }
-    if (self.manorHireButton) {
-        UILabel *detailLabel = (UILabel *)[self.manorHireButton viewWithTag:1002];
-        if (detailLabel) {
-            BOOL manorHireEnabled = AntForestManager.sharedInstance.enableManorHire;
-            NSUInteger manorHireCount = AntForestManager.sharedInstance.manorHireFriendIds.count;
-            detailLabel.text = !manorHireEnabled
-                ? @"已关闭；点击进入可开启自动雇佣并指定好友小鸡打工"
-                : (manorHireCount > 0
-                    ? [NSString stringWithFormat:@"已开启（已选 %lu 位好友）；按顺序顺延补满 2 个打工位，被召回自动补雇", (unsigned long)manorHireCount]
-                    : @"已开启（自动好友榜）；未指定好友时从庄园好友榜自动雇佣");
-        }
-    }
+    [AntForestManager.sharedInstance syncActiveUserIfNeeded];
+    [self syncSettingsControls];
+}
+- (void)updateWaterButtonDetail {
+    if (!self.waterButton) return;
+    UILabel *detailLabel = (UILabel *)[self.waterButton viewWithTag:1002];
+    if (!detailLabel) return;
+    AntForestManager *m = AntForestManager.sharedInstance;
+    detailLabel.text = [NSString stringWithFormat:@"已选 %lu 位好友，每次 %ldg；配置打开自动浇水与定时任务",
+                        (unsigned long)m.waterFriendIds.count, (long)m.waterGrams];
 }
 - (void)showSchedule { [self.navigationController pushViewController:[[AntForestSchedulePanel alloc] init] animated:YES]; }
 - (void)showStepSimulator { [self.navigationController pushViewController:[[AntForestStepSimulatorPanel alloc] init] animated:YES]; }
@@ -3094,55 +3395,46 @@ static void portLayoutTableHeaderTip(UITableView *tableView) {
     masterCard.layer.borderColor = [UIColor colorWithRed:0.78 green:0.89 blue:0.81 alpha:1.0].CGColor;
     masterCard.translatesAutoresizingMaskIntoConstraints = NO;
 
-    UIView *globalIcon = [self iconWithName:@"power.circle.fill" size:24];
     UILabel *globalLabel = [[UILabel alloc] init];
     globalLabel.text = @"自动化总开关";
     globalLabel.font = [UIFont systemFontOfSize:15.5 weight:UIFontWeightBold];
     globalLabel.textColor = [UIColor colorWithRed:0.07 green:0.31 blue:0.18 alpha:1.0];
     self.globalDetailLabel = [[UILabel alloc] init];
-    self.globalDetailLabel.font = [UIFont systemFontOfSize:11.5 weight:UIFontWeightMedium];
+    self.globalDetailLabel.font = [UIFont systemFontOfSize:11 weight:UIFontWeightMedium];
     self.globalDetailLabel.textColor = UIColor.secondaryLabelColor;
+    self.globalDetailLabel.numberOfLines = 2;
     self.globalDetailLabel.lineBreakMode = NSLineBreakByTruncatingTail;
-    UIStackView *globalText = [[UIStackView alloc] initWithArrangedSubviews:@[globalLabel, self.globalDetailLabel]];
-    globalText.axis = UILayoutConstraintAxisVertical;
-    globalText.spacing = 2;
-    UIStackView *globalLeading = [[UIStackView alloc] initWithArrangedSubviews:@[globalIcon, globalText]];
-    globalLeading.spacing = 10;
-    globalLeading.alignment = UIStackViewAlignmentCenter;
 
     UIButton *taskIntervalBtn = [UIButton buttonWithType:UIButtonTypeSystem];
     taskIntervalBtn.backgroundColor = UIColor.whiteColor;
     taskIntervalBtn.layer.borderWidth = 1;
     taskIntervalBtn.layer.borderColor = [UIColor colorWithRed:0.76 green:0.87 blue:0.79 alpha:1.0].CGColor;
     taskIntervalBtn.layer.cornerRadius = 9;
-    taskIntervalBtn.titleLabel.font = [UIFont monospacedDigitSystemFontOfSize:12.5 weight:UIFontWeightSemibold];
+    taskIntervalBtn.titleLabel.font = [UIFont monospacedDigitSystemFontOfSize:12 weight:UIFontWeightSemibold];
     [taskIntervalBtn setTitleColor:[UIColor colorWithRed:0.07 green:0.31 blue:0.18 alpha:1.0] forState:UIControlStateNormal];
     [taskIntervalBtn addTarget:self action:@selector(showTaskIntervalSettings) forControlEvents:UIControlEventTouchUpInside];
-    [taskIntervalBtn.widthAnchor constraintEqualToConstant:72].active = YES;
+    [taskIntervalBtn.widthAnchor constraintEqualToConstant:64].active = YES;
     [taskIntervalBtn.heightAnchor constraintEqualToConstant:30].active = YES;
+    [taskIntervalBtn setContentHuggingPriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
+    [taskIntervalBtn setContentCompressionResistancePriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
     self.taskIntervalButton = taskIntervalBtn;
 
     UISwitch *globalSwitch = [[UISwitch alloc] init];
     globalSwitch.onTintColor = [UIColor colorWithRed:0.07 green:0.45 blue:0.25 alpha:1.0];
     globalSwitch.on = initManager.enableGlobalAutomation;
     [globalSwitch addTarget:self action:@selector(toggleGlobalAutomation:) forControlEvents:UIControlEventValueChanged];
+    [globalSwitch setContentHuggingPriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
+    [globalSwitch setContentCompressionResistancePriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
     self.globalSwitch = globalSwitch;
     UIStackView *globalControls = [[UIStackView alloc] initWithArrangedSubviews:@[taskIntervalBtn, globalSwitch]];
-    globalControls.spacing = 8;
+    globalControls.spacing = 6;
     globalControls.alignment = UIStackViewAlignmentCenter;
-    [globalControls setContentHuggingPriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
-    [globalControls setContentCompressionResistancePriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
-    UIStackView *globalRow = [[UIStackView alloc] initWithArrangedSubviews:@[globalLeading, globalControls]];
-    globalRow.alignment = UIStackViewAlignmentCenter;
-    globalRow.distribution = UIStackViewDistributionFill;
-    globalRow.spacing = 8;
-    globalRow.translatesAutoresizingMaskIntoConstraints = NO;
+    UIView *globalRow = [self controlRowWithIcon:@"power.circle.fill" title:globalLabel detail:self.globalDetailLabel trailingView:globalControls];
 
     UIView *masterDivider = [[UIView alloc] init];
     masterDivider.backgroundColor = [UIColor colorWithRed:0.82 green:0.90 blue:0.84 alpha:1.0];
     masterDivider.translatesAutoresizingMaskIntoConstraints = NO;
 
-    UIView *probeIcon = [self iconWithName:@"antenna.radiowaves.left.and.right" size:24];
     UILabel *probeLabel = [[UILabel alloc] init];
     probeLabel.text = @"H5 探针抓包";
     probeLabel.font = [UIFont systemFontOfSize:15 weight:UIFontWeightSemibold];
@@ -3150,52 +3442,35 @@ static void portLayoutTableHeaderTip(UITableView *tableView) {
     self.probeDetailLabel = [[UILabel alloc] init];
     self.probeDetailLabel.font = [UIFont systemFontOfSize:11];
     self.probeDetailLabel.textColor = UIColor.secondaryLabelColor;
-    self.probeDetailLabel.adjustsFontSizeToFitWidth = YES;
-    self.probeDetailLabel.minimumScaleFactor = 0.8;
-    UIStackView *probeText = [[UIStackView alloc] initWithArrangedSubviews:@[probeLabel, self.probeDetailLabel]];
-    probeText.axis = UILayoutConstraintAxisVertical;
-    probeText.spacing = 2;
-    UIStackView *probeLeading = [[UIStackView alloc] initWithArrangedSubviews:@[probeIcon, probeText]];
-    probeLeading.spacing = 10;
-    probeLeading.alignment = UIStackViewAlignmentCenter;
+    self.probeDetailLabel.numberOfLines = 2;
+    self.probeDetailLabel.lineBreakMode = NSLineBreakByTruncatingTail;
     UISwitch *probeSwitch = [[UISwitch alloc] init];
     probeSwitch.onTintColor = [UIColor colorWithRed:0.15 green:0.42 blue:0.65 alpha:1.0];
     probeSwitch.on = [initManager isProbeActive];
     [probeSwitch addTarget:self action:@selector(toggleProbeLogging:) forControlEvents:UIControlEventValueChanged];
-    [probeSwitch setContentHuggingPriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
-    [probeSwitch setContentCompressionResistancePriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
     self.probeSwitch = probeSwitch;
-    UIStackView *probeRow = [[UIStackView alloc] initWithArrangedSubviews:@[probeLeading, probeSwitch]];
-    probeRow.alignment = UIStackViewAlignmentCenter;
-    probeRow.distribution = UIStackViewDistributionFill;
-    probeRow.spacing = 8;
-    probeRow.translatesAutoresizingMaskIntoConstraints = NO;
+    UIView *probeRow = [self controlRowWithIcon:@"antenna.radiowaves.left.and.right" title:probeLabel detail:self.probeDetailLabel trailingView:probeSwitch];
 
     [masterCard addSubview:globalRow];
     [masterCard addSubview:masterDivider];
     [masterCard addSubview:probeRow];
 
-    UIView *autoIcon = [self iconWithName:@"bag.fill" size:24];
     UILabel *autoLabel = [[UILabel alloc] init];
     autoLabel.text = @"自动收取";
     autoLabel.font = [UIFont systemFontOfSize:15.5 weight:UIFontWeightSemibold];
     autoLabel.textColor = UIColor.labelColor;
     UILabel *autoDetail = [[UILabel alloc] init];
-    autoDetail.text = @"自动窃取好友成熟能量（不含好友浇水球）";
-    autoDetail.font = [UIFont systemFontOfSize:11.5];
+    autoDetail.text = @"窃取好友成熟能量（不含好友浇水球）";
+    autoDetail.font = [UIFont systemFontOfSize:11];
     autoDetail.textColor = UIColor.secondaryLabelColor;
-    autoDetail.adjustsFontSizeToFitWidth = YES;
-    autoDetail.minimumScaleFactor = 0.8;
-    UIStackView *autoText = [[UIStackView alloc] initWithArrangedSubviews:@[autoLabel, autoDetail]];
-    autoText.axis = UILayoutConstraintAxisVertical;
-    autoText.spacing = 2;
+    autoDetail.numberOfLines = 2;
+    autoDetail.lineBreakMode = NSLineBreakByTruncatingTail;
     UISwitch *autoSwitch = [[UISwitch alloc] init];
     autoSwitch.on = initManager.enableAutoCollect;
     [autoSwitch addTarget:self action:@selector(toggleAutoCollect:) forControlEvents:UIControlEventValueChanged];
+    [autoSwitch setContentHuggingPriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
+    [autoSwitch setContentCompressionResistancePriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
     self.autoSwitch = autoSwitch;
-    UIStackView *autoLeading = [[UIStackView alloc] initWithArrangedSubviews:@[autoIcon, autoText]];
-    autoLeading.spacing = 10;
-    autoLeading.alignment = UIStackViewAlignmentCenter;
     self.statusLabel = [[UILabel alloc] init];
     self.statusLabel.font = [UIFont systemFontOfSize:11 weight:UIFontWeightMedium];
     self.statusLabel.textColor = [UIColor secondaryLabelColor];
@@ -3204,94 +3479,68 @@ static void portLayoutTableHeaderTip(UITableView *tableView) {
     autoTrailing.alignment = UIStackViewAlignmentCenter;
     autoTrailing.spacing = 2;
     [autoTrailing.widthAnchor constraintEqualToConstant:54].active = YES;
-    UIStackView *autoRow = [[UIStackView alloc] initWithArrangedSubviews:@[autoLeading, autoTrailing]];
-    autoRow.alignment = UIStackViewAlignmentCenter;
-    autoRow.distribution = UIStackViewDistributionEqualSpacing;
-    autoRow.translatesAutoresizingMaskIntoConstraints = NO;
+    UIView *autoRow = [self controlRowWithIcon:@"bag.fill" title:autoLabel detail:autoDetail trailingView:autoTrailing];
 
-    UIView *selfIcon = [self iconWithName:@"person.fill" size:24];
     UILabel *selfLabel = [[UILabel alloc] init];
     selfLabel.text = @"收取自己能量";
     selfLabel.font = [UIFont systemFontOfSize:15.5 weight:UIFontWeightSemibold];
     selfLabel.textColor = UIColor.labelColor;
     UILabel *selfDetail = [[UILabel alloc] init];
-    selfDetail.text = @"优先收取本人森林产生的成熟能量（不含好友浇水球）";
-    selfDetail.font = [UIFont systemFontOfSize:11.5];
+    selfDetail.text = @"优先收取本人成熟能量（不含好友浇水球）";
+    selfDetail.font = [UIFont systemFontOfSize:11];
     selfDetail.textColor = UIColor.secondaryLabelColor;
-    selfDetail.adjustsFontSizeToFitWidth = YES;
-    selfDetail.minimumScaleFactor = 0.8;
-    UIStackView *selfText = [[UIStackView alloc] initWithArrangedSubviews:@[selfLabel, selfDetail]];
-    selfText.axis = UILayoutConstraintAxisVertical;
-    selfText.spacing = 2;
+    selfDetail.numberOfLines = 2;
+    selfDetail.lineBreakMode = NSLineBreakByTruncatingTail;
     UISwitch *selfSwitch = [[UISwitch alloc] init];
     selfSwitch.on = initManager.enableSelfCollect;
     [selfSwitch addTarget:self action:@selector(toggleSelfCollect:) forControlEvents:UIControlEventValueChanged];
     self.selfSwitch = selfSwitch;
-    UIStackView *selfLeading = [[UIStackView alloc] initWithArrangedSubviews:@[selfIcon, selfText]];
-    selfLeading.spacing = 10; selfLeading.alignment = UIStackViewAlignmentCenter;
-    UIStackView *selfRow = [[UIStackView alloc] initWithArrangedSubviews:@[selfLeading, selfSwitch]];
-    selfRow.alignment = UIStackViewAlignmentCenter; selfRow.distribution = UIStackViewDistributionEqualSpacing; selfRow.translatesAutoresizingMaskIntoConstraints = NO;
+    UIView *selfRow = [self controlRowWithIcon:@"person.fill" title:selfLabel detail:selfDetail trailingView:selfSwitch];
 
-    UIView *rainIcon = [self iconWithName:@"cloud.rain.fill" size:24];
     UILabel *rainLabel = [[UILabel alloc] init];
     rainLabel.text = @"自动能量雨";
     rainLabel.font = [UIFont systemFontOfSize:15.5 weight:UIFontWeightSemibold];
     rainLabel.textColor = UIColor.labelColor;
     UILabel *rainDetail = [[UILabel alloc] init];
-    rainDetail.text = @"首页后台满分收能量雨（设置页指定赠好友）";
-    rainDetail.font = [UIFont systemFontOfSize:11.5];
+    rainDetail.text = @"首页后台满分收能量雨（设置页选赠好友）";
+    rainDetail.font = [UIFont systemFontOfSize:11];
     rainDetail.textColor = UIColor.secondaryLabelColor;
-    rainDetail.numberOfLines = 0;
-    UIStackView *rainText = [[UIStackView alloc] initWithArrangedSubviews:@[rainLabel, rainDetail]];
-    rainText.axis = UILayoutConstraintAxisVertical;
-    rainText.spacing = 2;
+    rainDetail.numberOfLines = 2;
+    rainDetail.lineBreakMode = NSLineBreakByTruncatingTail;
     UISwitch *rainSwitch = [[UISwitch alloc] init];
     rainSwitch.on = initManager.enableAutoRain;
     [rainSwitch addTarget:self action:@selector(toggleAutoRain:) forControlEvents:UIControlEventValueChanged];
-    [rainSwitch setContentHuggingPriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
-    [rainSwitch setContentCompressionResistancePriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
     self.rainSwitch = rainSwitch;
-    UIStackView *rainLeading = [[UIStackView alloc] initWithArrangedSubviews:@[rainIcon, rainText]];
-    rainLeading.spacing = 10;
-    rainLeading.alignment = UIStackViewAlignmentCenter;
-    UIStackView *rainRow = [[UIStackView alloc] initWithArrangedSubviews:@[rainLeading, rainSwitch]];
-    rainRow.alignment = UIStackViewAlignmentCenter;
-    rainRow.distribution = UIStackViewDistributionFill;
-    rainRow.spacing = 10;
-    rainRow.translatesAutoresizingMaskIntoConstraints = NO;
+    UIView *rainRow = [self controlRowWithIcon:@"cloud.rain.fill" title:rainLabel detail:rainDetail trailingView:rainSwitch];
 
-    UIView *loopIcon = [self iconWithName:@"clock.arrow.circlepath" size:24];
     UILabel *loopLabel = [[UILabel alloc] init];
     loopLabel.text = @"后台循环";
     loopLabel.font = [UIFont systemFontOfSize:15.5 weight:UIFontWeightSemibold];
     loopLabel.textColor = UIColor.labelColor;
     UILabel *loopDetail = [[UILabel alloc] init];
-    loopDetail.text = @"每隔设定分钟自动巡检收能量、照看庄园与任务";
-    loopDetail.font = [UIFont systemFontOfSize:11.5];
+    loopDetail.text = @"按设定间隔自动巡检收能量与任务";
+    loopDetail.font = [UIFont systemFontOfSize:11];
     loopDetail.textColor = UIColor.secondaryLabelColor;
-    loopDetail.numberOfLines = 0;
-    UIStackView *loopText = [[UIStackView alloc] initWithArrangedSubviews:@[loopLabel, loopDetail]];
-    loopText.axis = UILayoutConstraintAxisVertical;
-    loopText.spacing = 2;
+    loopDetail.numberOfLines = 2;
+    loopDetail.lineBreakMode = NSLineBreakByTruncatingTail;
     UIButton *intervalButton = [UIButton buttonWithType:UIButtonTypeSystem];
     intervalButton.layer.borderWidth = 1; intervalButton.layer.borderColor = UIColor.systemGray5Color.CGColor; intervalButton.layer.cornerRadius = 10;
-    intervalButton.titleLabel.font = [UIFont systemFontOfSize:13.5 weight:UIFontWeightSemibold];
+    intervalButton.titleLabel.font = [UIFont systemFontOfSize:13 weight:UIFontWeightSemibold];
     [intervalButton addTarget:self action:@selector(showIntervalSettings) forControlEvents:UIControlEventTouchUpInside];
+    [intervalButton.widthAnchor constraintEqualToConstant:60].active = YES;
+    [intervalButton setContentHuggingPriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
+    [intervalButton setContentCompressionResistancePriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
     self.intervalButton = intervalButton;
     [self updateIntervalLabel];
     UISwitch *loopSwitch = [[UISwitch alloc] init];
     loopSwitch.on = initManager.enableBackgroundLoop;
     [loopSwitch addTarget:self action:@selector(toggleBackgroundLoop:) forControlEvents:UIControlEventValueChanged];
+    [loopSwitch setContentHuggingPriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
+    [loopSwitch setContentCompressionResistancePriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
     self.loopSwitch = loopSwitch;
-    UIStackView *loopLeading = [[UIStackView alloc] initWithArrangedSubviews:@[loopIcon, loopText]];
-    loopLeading.spacing = 10; loopLeading.alignment = UIStackViewAlignmentCenter;
-    [intervalButton.widthAnchor constraintEqualToConstant:68].active = YES;
     UIStackView *loopControls = [[UIStackView alloc] initWithArrangedSubviews:@[intervalButton, loopSwitch]];
-    loopControls.spacing = 8; loopControls.alignment = UIStackViewAlignmentCenter;
-    [loopControls setContentHuggingPriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
-    [loopControls setContentCompressionResistancePriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
-    UIStackView *loopRow = [[UIStackView alloc] initWithArrangedSubviews:@[loopLeading, loopControls]];
-    loopRow.alignment = UIStackViewAlignmentCenter; loopRow.distribution = UIStackViewDistributionFill; loopRow.spacing = 10; loopRow.translatesAutoresizingMaskIntoConstraints = NO;
+    loopControls.spacing = 6; loopControls.alignment = UIStackViewAlignmentCenter;
+    UIView *loopRow = [self controlRowWithIcon:@"clock.arrow.circlepath" title:loopLabel detail:loopDetail trailingView:loopControls];
 
     self.tableView = [[UITableView alloc] initWithFrame:CGRectZero style:UITableViewStylePlain];
     self.tableView.dataSource = self;
@@ -3315,9 +3564,9 @@ static void portLayoutTableHeaderTip(UITableView *tableView) {
     [self.view addSubview:grabber];
     UIButton *versionButton = [UIButton buttonWithType:UIButtonTypeSystem];
 #if ENABLE_RAIN_CANVAS_PROBE
-    [versionButton setTitle:@"当前版本：v3.3.3 能量雨画布探针版 · 更新日志 ›" forState:UIControlStateNormal];
+    [versionButton setTitle:@"当前版本：v3.3.5 能量雨画布探针版 · 更新日志 ›" forState:UIControlStateNormal];
 #else
-    [versionButton setTitle:@"当前版本：v3.3.3 正式版 · 更新日志 ›" forState:UIControlStateNormal];
+    [versionButton setTitle:@"当前版本：v3.3.5 正式版 · 更新日志 ›" forState:UIControlStateNormal];
 #endif
     versionButton.titleLabel.font = [UIFont systemFontOfSize:11 weight:UIFontWeightRegular];
     [versionButton setTitleColor:[UIColor systemGray2Color] forState:UIControlStateNormal];
@@ -3381,12 +3630,10 @@ static void portLayoutTableHeaderTip(UITableView *tableView) {
         [autoRow.topAnchor constraintEqualToAnchor:card.topAnchor constant:8],
         [autoRow.leadingAnchor constraintEqualToAnchor:card.leadingAnchor constant:14],
         [autoRow.trailingAnchor constraintEqualToAnchor:card.trailingAnchor constant:-14],
-        [autoLeading.trailingAnchor constraintLessThanOrEqualToAnchor:autoTrailing.leadingAnchor constant:-10],
         
         [selfRow.topAnchor constraintEqualToAnchor:autoRow.bottomAnchor constant:8],
         [selfRow.leadingAnchor constraintEqualToAnchor:card.leadingAnchor constant:14],
         [selfRow.trailingAnchor constraintEqualToAnchor:card.trailingAnchor constant:-14],
-        [selfLeading.trailingAnchor constraintLessThanOrEqualToAnchor:selfSwitch.leadingAnchor constant:-10],
         
         [divider0.topAnchor constraintEqualToAnchor:selfRow.topAnchor constant:-4],
         [divider0.leadingAnchor constraintEqualToAnchor:card.leadingAnchor constant:14], [divider0.trailingAnchor constraintEqualToAnchor:card.trailingAnchor constant:-14], [divider0.heightAnchor constraintEqualToConstant:1],
@@ -3394,7 +3641,6 @@ static void portLayoutTableHeaderTip(UITableView *tableView) {
         [rainRow.topAnchor constraintEqualToAnchor:selfRow.bottomAnchor constant:8],
         [rainRow.leadingAnchor constraintEqualToAnchor:card.leadingAnchor constant:14],
         [rainRow.trailingAnchor constraintEqualToAnchor:card.trailingAnchor constant:-14],
-        [rainLeading.trailingAnchor constraintLessThanOrEqualToAnchor:rainSwitch.leadingAnchor constant:-10],
         
         [divider1.topAnchor constraintEqualToAnchor:rainRow.topAnchor constant:-4],
         [divider1.leadingAnchor constraintEqualToAnchor:card.leadingAnchor constant:14], [divider1.trailingAnchor constraintEqualToAnchor:card.trailingAnchor constant:-14], [divider1.heightAnchor constraintEqualToConstant:1],
@@ -3402,7 +3648,6 @@ static void portLayoutTableHeaderTip(UITableView *tableView) {
         [loopRow.topAnchor constraintEqualToAnchor:rainRow.bottomAnchor constant:8],
         [loopRow.leadingAnchor constraintEqualToAnchor:card.leadingAnchor constant:14],
         [loopRow.trailingAnchor constraintEqualToAnchor:card.trailingAnchor constant:-14],
-        [loopLeading.trailingAnchor constraintLessThanOrEqualToAnchor:loopControls.leadingAnchor constant:-10],
         
         [divider2.topAnchor constraintEqualToAnchor:loopRow.topAnchor constant:-4],
         [divider2.leadingAnchor constraintEqualToAnchor:card.leadingAnchor constant:14], [divider2.trailingAnchor constraintEqualToAnchor:card.trailingAnchor constant:-14], [divider2.heightAnchor constraintEqualToConstant:1],
@@ -3422,6 +3667,12 @@ static void portLayoutTableHeaderTip(UITableView *tableView) {
     [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(syncAllControls) name:@"AntForestGlobalStateChanged" object:nil];
     [self syncAllControls];
     [self refresh];
+}
+
+- (void)viewWillAppear:(BOOL)animated {
+    [super viewWillAppear:animated];
+    [[AntForestManager sharedInstance] syncActiveUserIfNeeded];
+    [self syncAllControls];
 }
 
 - (void)dealloc {
@@ -3502,12 +3753,78 @@ static void portLayoutTableHeaderTip(UITableView *tableView) {
     [self presentViewController:settings animated:YES completion:nil];
 }
 
+- (UIView *)controlRowWithIcon:(NSString *)iconName title:(UILabel *)titleLabel detail:(UILabel *)detailLabel trailingView:(UIView *)trailingView {
+    UIView *row = [[UIView alloc] init];
+    row.translatesAutoresizingMaskIntoConstraints = NO;
+
+    UIView *icon = [self iconWithName:iconName size:24];
+    icon.translatesAutoresizingMaskIntoConstraints = NO;
+    UIView *textContainer = [[UIView alloc] init];
+    textContainer.translatesAutoresizingMaskIntoConstraints = NO;
+    titleLabel.translatesAutoresizingMaskIntoConstraints = NO;
+    detailLabel.translatesAutoresizingMaskIntoConstraints = NO;
+    trailingView.translatesAutoresizingMaskIntoConstraints = NO;
+
+    [icon setContentHuggingPriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
+    [icon setContentCompressionResistancePriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
+    [textContainer setContentHuggingPriority:UILayoutPriorityDefaultLow forAxis:UILayoutConstraintAxisHorizontal];
+    [textContainer setContentCompressionResistancePriority:UILayoutPriorityDefaultLow forAxis:UILayoutConstraintAxisHorizontal];
+    [titleLabel setContentHuggingPriority:UILayoutPriorityDefaultLow forAxis:UILayoutConstraintAxisHorizontal];
+    [titleLabel setContentCompressionResistancePriority:UILayoutPriorityDefaultLow forAxis:UILayoutConstraintAxisHorizontal];
+    [detailLabel setContentHuggingPriority:UILayoutPriorityDefaultLow forAxis:UILayoutConstraintAxisHorizontal];
+    [detailLabel setContentCompressionResistancePriority:UILayoutPriorityDefaultLow forAxis:UILayoutConstraintAxisHorizontal];
+    [trailingView setContentHuggingPriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
+    [trailingView setContentCompressionResistancePriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
+
+    [textContainer addSubview:titleLabel];
+    [textContainer addSubview:detailLabel];
+    [row addSubview:icon];
+    [row addSubview:textContainer];
+    [row addSubview:trailingView];
+
+    NSLayoutConstraint *textTopPin = [textContainer.topAnchor constraintEqualToAnchor:row.topAnchor];
+    textTopPin.priority = UILayoutPriorityDefaultHigh;
+    NSLayoutConstraint *textBottomPin = [textContainer.bottomAnchor constraintEqualToAnchor:row.bottomAnchor];
+    textBottomPin.priority = UILayoutPriorityDefaultHigh;
+
+    [NSLayoutConstraint activateConstraints:@[
+        [icon.leadingAnchor constraintEqualToAnchor:row.leadingAnchor],
+        [icon.centerYAnchor constraintEqualToAnchor:row.centerYAnchor],
+        [icon.topAnchor constraintGreaterThanOrEqualToAnchor:row.topAnchor],
+        [icon.bottomAnchor constraintLessThanOrEqualToAnchor:row.bottomAnchor],
+
+        [trailingView.trailingAnchor constraintEqualToAnchor:row.trailingAnchor],
+        [trailingView.centerYAnchor constraintEqualToAnchor:row.centerYAnchor],
+        [trailingView.topAnchor constraintGreaterThanOrEqualToAnchor:row.topAnchor],
+        [trailingView.bottomAnchor constraintLessThanOrEqualToAnchor:row.bottomAnchor],
+
+        [textContainer.leadingAnchor constraintEqualToAnchor:icon.trailingAnchor constant:8],
+        [textContainer.trailingAnchor constraintEqualToAnchor:trailingView.leadingAnchor constant:-8],
+        [textContainer.centerYAnchor constraintEqualToAnchor:row.centerYAnchor],
+        [textContainer.topAnchor constraintGreaterThanOrEqualToAnchor:row.topAnchor],
+        [textContainer.bottomAnchor constraintLessThanOrEqualToAnchor:row.bottomAnchor],
+        textTopPin,
+        textBottomPin,
+
+        [titleLabel.topAnchor constraintEqualToAnchor:textContainer.topAnchor],
+        [titleLabel.leadingAnchor constraintEqualToAnchor:textContainer.leadingAnchor],
+        [titleLabel.trailingAnchor constraintEqualToAnchor:textContainer.trailingAnchor],
+
+        [detailLabel.topAnchor constraintEqualToAnchor:titleLabel.bottomAnchor constant:2],
+        [detailLabel.leadingAnchor constraintEqualToAnchor:textContainer.leadingAnchor],
+        [detailLabel.trailingAnchor constraintEqualToAnchor:textContainer.trailingAnchor],
+        [detailLabel.bottomAnchor constraintEqualToAnchor:textContainer.bottomAnchor],
+    ]];
+    return row;
+}
+
 - (UIView *)iconWithName:(NSString *)name size:(CGFloat)size {
     UIImageView *imageView = [[UIImageView alloc] initWithImage:[UIImage systemImageNamed:name]];
     imageView.tintColor = [UIColor colorWithRed:0.07 green:0.31 blue:0.18 alpha:1.0];
     imageView.contentMode = UIViewContentModeScaleAspectFit;
     if (size <= 26) {
         UIView *badge = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 30, 30)];
+        badge.translatesAutoresizingMaskIntoConstraints = NO;
         badge.backgroundColor = [UIColor colorWithRed:0.90 green:0.95 blue:0.91 alpha:1.0];
         badge.layer.cornerRadius = 15;
         imageView.frame = CGRectMake(8, 8, 14, 14);
@@ -3700,7 +4017,7 @@ static void portLayoutTableHeaderTip(UITableView *tableView) {
     NSString *stepDesc = AFStepSimulator.shared.effectivelyEnabled
         ? @"开"
         : (AFStepSimulator.shared.enabled ? @"开（总开关关闭已暂停）" : @"关");
-    NSString *header = [NSString stringWithFormat:@"AntForestPort-Ocean 收取日志（v3.3.3）\n导出时间：%@\n当前账号：%@，自动化总开关=%@，任务排队间隔=%ld 秒，H5探针抓包=%@\n配置：自动收取=%@，收取自己=%@，收取好友浇水球=%@，收取节奏=%@，自动能量雨=%@，赚能量（打地鼠玩法）=%@，神奇海洋清理=%@，神奇海洋任务=%@，领奖励与森林寻宝=%@，AI摸鱼=%@，神奇物种任务=%@，芭芭农场做任务集肥料=%@，金豆夺宝=%@，蚂蚁庄园=%@，庄园雇佣小鸡=%@，新版保护地（大富翁）=%@，光盘与绿色打卡=%@，自动复活好友过期能量=%@，后台循环=%@，循环间隔=%ld 秒，定时收取=%@，打开蚂蚁森林自动浇水=%@，定时自动浇水=%@（%ld g，%lu 位好友），步数模拟=%@\n统计：今日=%ld g，累计=%ld g，日志条目=%lu\n\n",
+    NSString *header = [NSString stringWithFormat:@"AntForestPort-Ocean 收取日志（v3.3.5）\n导出时间：%@\n当前账号：%@，自动化总开关=%@，任务排队间隔=%ld 秒，H5探针抓包=%@\n配置：自动收取=%@，收取自己=%@，收取好友浇水球=%@，收取节奏=%@，自动能量雨=%@，赚能量（打地鼠玩法）=%@，神奇海洋清理=%@，神奇海洋任务=%@，领奖励与森林寻宝=%@，AI摸鱼=%@，神奇物种任务=%@，芭芭农场做任务集肥料=%@，金豆夺宝=%@，蚂蚁庄园=%@，庄园雇佣小鸡=%@，新版保护地（大富翁）=%@，光盘与绿色打卡=%@，自动复活好友过期能量=%@，后台循环=%@，循环间隔=%ld 秒，定时收取=%@，打开蚂蚁森林自动浇水=%@，定时自动浇水=%@（%ld g，%lu 位好友），步数模拟=%@\n统计：今日=%ld g，累计=%ld g，日志条目=%lu\n\n",
                       getCurrentDateTimeString(), [manager maskedActiveUserDisplay], manager.enableGlobalAutomation ? @"开" : @"关", (long)manager.taskIntervalSeconds, [manager isProbeActive] ? @"开" : @"关", manager.enableAutoCollect ? @"开" : @"关", manager.enableSelfCollect ? @"开" : @"关", manager.enableCollectWateringBubbles ? @"开" : @"关", (manager.collectSpeedMode == 2 ? @"极速" : (manager.collectSpeedMode == 1 ? @"均衡" : @"安全")), manager.enableAutoRain ? @"开" : @"关", manager.enableAutoEarn ? @"开" : @"关", manager.enableCleanOcean ? @"开" : @"关", manager.enableAutoOceanTasks ? @"开" : @"关", rewardDesc, manager.enableAutoAIFish ? @"开" : @"关", manager.enableAutoDodoTasks ? @"开" : @"关", manager.enableAutoFarmTasks ? @"开" : @"关", manager.enableAutoGoldenBean ? @"开" : @"关", manager.enableAutoManor ? @"开" : @"关", manager.enableManorHire ? @"开" : @"关", manager.enableAutoPatrolNew ? @"开" : @"关", manager.enableAutoEcoLife ? @"开" : @"关", manager.enableAutoRevive ? @"开" : @"关", manager.enableBackgroundLoop ? @"开" : @"关", (long)manager.collectInterval, manager.enableScheduledCollect ? @"开" : @"关", manager.enableWaterOnLaunch ? @"开" : @"关", manager.enableAutoWater ? @"开" : @"关", (long)manager.waterGrams, (unsigned long)manager.waterFriendIds.count, stepDesc, (long)manager.todayCollectedEnergy, (long)manager.totalCollectedEnergy, (unsigned long)records.count];
     NSMutableString *fullOutput = [NSMutableString stringWithString:header];
     if (records.count) {
@@ -3723,7 +4040,10 @@ static void portLayoutTableHeaderTip(UITableView *tableView) {
 }
 
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
-    return ((AntForestManager *)[AntForestManager sharedInstance]).logRecord.count;
+    AntForestManager *manager = [AntForestManager sharedInstance];
+    @synchronized (manager) {
+        return manager.logRecord.count;
+    }
 }
 
 - (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
@@ -3759,8 +4079,15 @@ static void portLayoutTableHeaderTip(UITableView *tableView) {
         icon = [cell.contentView viewWithTag:1];
         label = [cell.contentView viewWithTag:2];
     }
-    NSArray *logs = ((AntForestManager *)[AntForestManager sharedInstance]).logRecord;
-    label.text = logs[logs.count - indexPath.row - 1];
+    AntForestManager *manager = [AntForestManager sharedInstance];
+    NSString *entry = @"";
+    @synchronized (manager) {
+        NSArray *logs = manager.logRecord;
+        if (indexPath.row >= 0 && (NSUInteger)indexPath.row < logs.count) {
+            entry = logs[logs.count - (NSUInteger)indexPath.row - 1];
+        }
+    }
+    label.text = entry;
     cell.backgroundColor = [UIColor clearColor];
     return cell;
 }
@@ -3768,6 +4095,7 @@ static void portLayoutTableHeaderTip(UITableView *tableView) {
 @end
 
 static void showLogPanel(UIButton *button) {
+    [[AntForestManager sharedInstance] syncActiveUserIfNeeded];
     UIResponder *responder = button;
     while (responder && ![responder isKindOfClass:[UIViewController class]]) responder = responder.nextResponder;
     UIViewController *presenter = (UIViewController *)responder;
@@ -3975,31 +4303,37 @@ static void addLogButton(UIViewController *controller, BOOL reveal) {
 static void installRuntimeProbeHooksOnce(void);
 
 static void initializeManager(void) {
-    AntForestManager *manager = [AntForestManager sharedInstance];
-    manager.bridgeProbeHandler = ^{
-        probeAndRestoreForestBridge();
-    };
-    manager.probeActivationHandler = ^{
-        installRuntimeProbeHooksOnce();
-    };
-    NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
-    NSString *initialUid = nil;
-    // 仅在已完成老版本强制迁移后，才恢复上次活跃账号档案；老版本升级首次启动先走 default 静默态，待首个匹配账号出现时强制迁移旧数据
-    if ([defaults boolForKey:@"af_legacy_migrated_v1"]) {
-        NSString *lastUid = [defaults stringForKey:@"af_lastActiveUserId"];
-        if ([lastUid isKindOfClass:NSString.class] && lastUid.length > 0 && ![lastUid isEqualToString:@"default"]) {
-            initialUid = lastUid;
+    static dispatch_once_t initOnceToken;
+    dispatch_once(&initOnceToken, ^{
+        AntForestManager *manager = [AntForestManager sharedInstance];
+        manager.bridgeProbeHandler = ^{
+            probeAndRestoreForestBridge();
+        };
+        manager.probeActivationHandler = ^{
+            installRuntimeProbeHooksOnce();
+        };
+        manager.activeUserIdDetector = ^NSString * _Nullable{
+            return detectCurrentAlipayNativeUserId();
+        };
+        NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
+        NSString *initialUid = detectCurrentAlipayNativeUserId();
+        // 若原生尚未就绪且已完成老版本强制迁移，才兜底恢复上次活跃账号档案；老版本升级首次启动走 default 静默态，待首个匹配账号出现时强制迁移旧数据
+        if (!initialUid.length && [defaults boolForKey:@"af_legacy_migrated_v1"]) {
+            NSString *lastUid = [defaults stringForKey:@"af_lastActiveUserId"];
+            if ([lastUid isKindOfClass:NSString.class] && lastUid.length > 0 && ![lastUid isEqualToString:@"default"]) {
+                initialUid = lastUid;
+            }
         }
-    }
-    [manager loadProfileForUserId:initialUid];
-    probeAndRestoreForestBridge();
-    [manager recordStage:[NSString stringWithFormat:@"诊断 · 初始化：账号=%@，总开关=%d，任务间隔=%lds，探针=%d，自动=%d，循环=%d",
-                          [manager maskedActiveUserDisplay],
-                          manager.enableGlobalAutomation,
-                          (long)manager.taskIntervalSeconds,
-                          [manager isProbeActive],
-                          manager.enableAutoCollect,
-                          manager.enableBackgroundLoop]];
+        [manager loadProfileForUserId:initialUid];
+        probeAndRestoreForestBridge();
+        [manager recordStage:[NSString stringWithFormat:@"诊断 · 初始化：账号=%@，总开关=%d，任务间隔=%lds，探针=%d，自动=%d，循环=%d",
+                              [manager maskedActiveUserDisplay],
+                              manager.enableGlobalAutomation,
+                              (long)manager.taskIntervalSeconds,
+                              [manager isProbeActive],
+                              manager.enableAutoCollect,
+                              manager.enableBackgroundLoop]];
+    });
 }
 
 static BOOL isSilentTransitTaskURL(NSURL *url) {
@@ -4057,6 +4391,7 @@ static void portViewDidAppear(id self, SEL _cmd, BOOL animated) {
     }
 
     AntForestManager *manager = [AntForestManager sharedInstance];
+    [manager syncActiveUserIfNeededWithThrottle:0.5];
     if ([manager isProbeActive]) {
         @try {
             NSMutableArray *meta = [NSMutableArray array];
@@ -4861,6 +5196,8 @@ static id portTransformResponseData(id self, SEL _cmd, id value) {
         NSString *bridgeUrlStr = [manager effectiveUrlForBridge:self];
         if (bridgeUrlStr.length) ctrlUrl = [NSURL URLWithString:bridgeUrlStr];
     }
+    [manager syncActiveUserIfNeededWithThrottle:0.5];
+    syncAccountFromResponsePayload(value, self, ctrlUrl);
     if ([manager isProbeActive]) {
         @try {
             NSString *resStr = nil;
@@ -5256,6 +5593,7 @@ static BOOL hookMethod(Class cls, SEL selector, IMP replacement, IMP *original) 
 static void (*originalDTViewDidAppear)(UIViewController *self, SEL _cmd, BOOL animated);
 static void portDTViewDidAppear(UIViewController *self, SEL _cmd, BOOL animated) {
     if (originalDTViewDidAppear) originalDTViewDidAppear(self, _cmd, animated);
+    [[AntForestManager sharedInstance] syncActiveUserIfNeededWithThrottle:0.5];
     NSString *clsName = NSStringFromClass(self.class);
     if ([clsName containsString:@"Launcher"] || [clsName isEqualToString:@"DTViewController"]) {
         addLogButton(self, NO);
@@ -5312,8 +5650,14 @@ static void installHooks(void) {
         initializeManager();
         [[NSNotificationCenter defaultCenter] addObserverForName:UIApplicationDidBecomeActiveNotification object:nil queue:NSOperationQueue.mainQueue usingBlock:^(__unused NSNotification *notification) {
             shouldRevealLeafOnNextForestAppearance = YES;
+            [[AntForestManager sharedInstance] syncActiveUserIfNeeded];
             [[AFStepSimulator shared] installAvailableHooks];
         }];
+        for (NSString *loginNoteName in @[@"kLoginSuccessNotification", @"LoginSuccessNotification", @"kSSAuthDidLoginNotification", @"SAAccountDidSwitchNotification", @"kAPUserDidLoginNotification", @"APUserDidChangeNotification"]) {
+            [[NSNotificationCenter defaultCenter] addObserverForName:loginNoteName object:nil queue:NSOperationQueue.mainQueue usingBlock:^(__unused NSNotification *notification) {
+                [[AntForestManager sharedInstance] syncActiveUserIfNeeded];
+            }];
+        }
         [[NSNotificationCenter defaultCenter] addObserverForName:@"AntForestGlobalStateChanged" object:nil queue:NSOperationQueue.mainQueue usingBlock:^(__unused NSNotification *notification) {
             refreshVisibleLeafButtonAppearance();
         }];

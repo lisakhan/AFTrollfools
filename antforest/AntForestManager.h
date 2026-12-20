@@ -50,6 +50,7 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, readonly) BOOL isSerialQueueRunning; // 单轨串行队列运行状态
 @property (nonatomic, readonly) NSUInteger accountEpoch; // 切号/急停代际版本号，用于作废旧延迟任务
 @property (nonatomic, copy, nullable) void (^probeActivationHandler)(void); // 首次启用探针时按需安装额外 Hook
+@property (nonatomic, copy, nullable) NSString * _Nullable (^activeUserIdDetector)(void); // 主动探测支付宝原生当前登录账号 UID
 
 @property (assign, nonatomic) BOOL enableAutoCollect; //允许自动收集则自动开启后台模式（仅窃取好友成熟能量，不含好友浇水球）
 @property (assign, nonatomic) NSInteger collectSpeedMode; // 收取节奏档位：0=安全防风控档（默认），1=均衡提速档，2=极速全速档
@@ -223,6 +224,8 @@ NS_ASSUME_NONNULL_BEGIN
 
 -(void)loadProfileForUserId:(nullable NSString *)userId;
 -(void)switchToUserId:(NSString *)newUserId preservingBridge:(nullable id)activeBridge;
+-(BOOL)syncActiveUserIfNeeded;
+-(BOOL)syncActiveUserIfNeededWithThrottle:(NSTimeInterval)minInterval;
 -(NSString *)maskedActiveUserDisplay;
 
 // 全局自动化总开关、H5 探针互斥控制与严格单轨串行任务调度
@@ -292,6 +295,7 @@ NS_ASSUME_NONNULL_BEGIN
 
 // 好友浇水：仅由“好友浇水设置”手动或定时触发，与自动收取独立。
 -(void)refreshWaterFriends;
+-(BOOL)requestRefreshFriendListWithError:(NSString * _Nullable * _Nullable)errorMessage;
 -(void)startWateringSelectedFriendsWithReason:(NSString *)reason;
 -(void)startLaunchWateringThenCollect;
 -(void)handleWaterResponse:(id)args;

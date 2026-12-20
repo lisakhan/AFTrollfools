@@ -42,7 +42,20 @@
 - 收取日志：最新记录显示在顶部；保留开关状态、本轮扫描开始/结束、浇水赠能、好友浇水和成功收取结果，并区分自己与好友能量。
 - 能量统计：今日显示 g；累计满 1,000 g 后按两位小数换算为 kg；收取成功回包会去重计入统计。
 
-> v3.3.3 正式版：iOS 15 及以上请使用 [`AntForestPort-v3.3.3.dylib`](build/AntForestPort-v3.3.3.dylib)；iOS 14 可通过 `make ios14` 构建独立兼容包 [`AntForestPort-v3.3.3-iOS14.dylib`](build/AntForestPort-v3.3.3-iOS14.dylib)。新增全局「自动化总开关」（默认关闭，统一控制全部自动任务与步数模拟）、运行时「H5 探针抓包」（与总开关严格互斥）、多账号独立配置隔离与安全迁移、严格单轨串行任务调度器（3～60 秒可调间隔）与「收取好友浇水能量」独立开关，内置 v3.3.3 更新日志页，默认构建为 `arm64` 单架构 dylib（兼容全系 64 位设备 App Store 版支付宝）。
+> v3.3.5 正式版：iOS 15 及以上请使用 [`AntForestPort-v3.3.5.dylib`](build/AntForestPort-v3.3.5.dylib)；iOS 14 可通过 `make ios14` 构建独立兼容包 [`AntForestPort-v3.3.5-iOS14.dylib`](build/AntForestPort-v3.3.5-iOS14.dylib)。彻底修复多账号切号后控制面板数据未即时刷新及好友列表残留上一账号且无法刷新删除的问题，完整包含全局「自动化总开关」（含步数模拟）、运行时「H5 探针抓包」（互斥）、多账号隔离、单轨串行调度与「收取好友浇水能量」独立开关，内置 v3.3.5 更新日志页，默认构建为 `arm64` 单架构 dylib（兼容全系 64 位设备 App Store 版支付宝）。
+
+## v3.3.5 正式版更新说明
+
+- **👤 多账号切号全量同步与好友列表刷新修复**：
+  - **支付宝原生账号主动探测**：新增支付宝当前登录账号原生安全探测与登录/切号通知监听，切号后打开任意控制面板或进入庄园/农场即可即时切换至当前账号档案，不再滞后等待森林首页回包；
+  - **好友列表全量替换刷新与残留清理**：修复好友浇水、能量雨赠送与蚂蚁庄园雇佣面板切号后残留上一账号好友且「刷新」删不掉的问题；点击「刷新」自动翻页拉齐当前账号好友总榜，全量替换缓存并清除非当前账号残留好友与失效勾选，未绑定当前账号森林桥接时给出明确提示；
+  - **全部 10 个有状态控制面板同步补齐**：补齐后台循环间隔、任务排队间隔等全部控制面板的切号监听与 `viewWillAppear:` 同步，切断跨账号异步缓存与延迟请求污染。
+
+## v3.3.4 正式版更新说明
+
+- **🎨 开关行布局防溢出修复**：
+  - **步数模拟子开关修复**：精简步数模拟开关副标题文案，锁定右侧 `UISwitch` 抗压缩优先级与精确边距约束，彻底修复长文案将开关顶出屏幕右侧导致界面错位与无法触控的问题；
+  - **全面板开关行加固**：主面板 6 个开关行改用直接 Auto Layout 约束，并同步加固定时收取、好友浇水、庄园雇佣与功能设置页中的开关行约束，避免任意机型或字体大小下发生开关溢出。
 
 ## v3.3.3 正式版更新说明
 
@@ -118,13 +131,13 @@
 
 ## iOS 14 独立版本
 
-- iOS 14 请使用独立包 `AntForestPort-v3.3.3-iOS14.dylib`；该兼容包包含 v3.3.3 正式全部功能，不替代 iOS 15+ 的标准包。
+- iOS 14 请使用独立包 `AntForestPort-v3.3.5-iOS14.dylib`；该兼容包包含 v3.3.5 正式全部功能，不替代 iOS 15+ 的标准包。
 - 该包移除了 iOS 15 才提供的 `UISheetPresentationControllerDetent` 与 `customDetent` 引用，面板使用 iOS 14 可用的标准 PageSheet。
 - 已在 iPhone 12 Pro Max、iOS 14.2.1、支付宝 12.12.10、TrollFools 环境完成注入与功能验证。
 
 ## 使用说明
 
-1. 使用巨魔注入器 TrollFools 注入 [`AntForestPort-v3.3.3.dylib`](build/AntForestPort-v3.3.3.dylib) 到支付宝。
+1. 使用巨魔注入器 TrollFools 注入 [`AntForestPort-v3.3.5.dylib`](build/AntForestPort-v3.3.5.dylib) 到支付宝。
 2. 注入前移除旧的 `AntForestProbe.dylib` 或旧版插件，避免两个 dylib 同时 Hook 同一方法。
 3. 完全杀掉并重开支付宝，进入蚂蚁森林。
 4. 点击右侧叶子按钮；需要调整位置时，直接拖动叶子图标。静置约 2 秒后叶子会自动贴边缩小；左侧向右滑、右侧向左滑可再次展开。
@@ -154,7 +167,7 @@ TrollStore 与 TrollFools 解决的是安装、签名绕过和向目标 App 注�
 
 后台使用步骤：
 
-1. 使用 TrollFools 同时向支付宝注入 `AntForestPort-v3.3.3.dylib` 和 `ImmortalizerJailed.dylib`。
+1. 使用 TrollFools 同时向支付宝注入 `AntForestPort-v3.3.5.dylib` 和 `ImmortalizerJailed.dylib`。
 2. 完全杀掉并重新打开支付宝，进入蚂蚁森林首页。
 3. 点击叶子按钮，在收取记录面板中开启“自动收取”。
 4. 点击 ImmortalizerJailed 的浮动按钮启用保活。
@@ -176,7 +189,7 @@ TrollStore 与 TrollFools 解决的是安装、签名绕过和向目标 App 注�
 | 项目 | 当前状态 |
 | --- | --- |
 | CPU 架构 | A11 及以下使用 `arm64`；A12 及以上使用 `arm64e` |
-| iOS | 标准 v3.3.3 包支持 iOS 15 及以上；iOS 14 继续使用独立 `AntForestPort-v3.3.3-iOS14.dylib` |
+| iOS | 标准 v3.3.5 包支持 iOS 15 及以上；iOS 14 继续使用独立 `AntForestPort-v3.3.5-iOS14.dylib` |
 | 屏幕尺寸 | 使用 Auto Layout；标准版、Plus、Pro、Pro Max 均应自适应 |
 | 非越狱 | 需要巨魔商店 TrollStore 与巨魔注入器 TrollFools 都支持目标系统 |
 | 越狱 | 可手动注入 dylib；暂未提供 rootful/rootless `.deb` 包 |
@@ -214,13 +227,13 @@ TrollStore 与 TrollFools 解决的是安装、签名绕过和向目标 App 注�
 DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer make
 ```
 
-本地默认构建 v3.3.3 正式产物（`arm64`）位于 `build/AntForestPort-v3.3.3.dylib`；如需构建 iOS 14 兼容包，可显式执行 `make ios14`（产物位于 `build/AntForestPort-v3.3.3-iOS14.dylib`）。
+本地默认构建 v3.3.5 正式产物（`arm64`）位于 `build/AntForestPort-v3.3.5.dylib`；如需构建 iOS 14 兼容包，可显式执行 `make ios14`（产物位于 `build/AntForestPort-v3.3.5-iOS14.dylib`）。
 
-GitHub Release 的通用 dylib 按 `AntForestPort-v3.3.3.dylib` 命名。
+GitHub Release 的通用 dylib 按 `AntForestPort-v3.3.5.dylib` 命名。
 
 ## 开发分支约定
 
-- `main`：正式主干分支与发布线（当前为 v3.3.3 正式版）。
+- `main`：正式主干分支与发布线（当前为 v3.3.5 正式版）。
 - `release/v2.8.3-1`：上一正式维护线。
 - `release/v2.8.3-1-ios14`：iOS 14 独立兼容构建，单独发布，不影响 iOS 15+ 正式包。
 - `feature/earn-energy-probe`：保留“赚能量”玩法的实验与诊断记录；已验证的自动点击逻辑已合入正式开发线。

@@ -1,0 +1,46 @@
+#!/bin/sh
+set -eu
+
+root_dir="$(cd "$(dirname "$0")/.." && pwd)"
+step_header="$root_dir/antforest/StepSimulator.h"
+step_file="$root_dir/antforest/StepSimulator.m"
+manager_file="$root_dir/antforest/AntForestManager.m"
+entry_file="$root_dir/PortEntry.m"
+makefile="$root_dir/Makefile"
+
+echo "[1/4] Checking Step Simulator Start-Time Gating..."
+grep -Fq 'startTimeReached' "$step_header"
+grep -Fq 'switchEffectivelyEnabled' "$step_header"
+grep -Fq 'todayLastSimulatedStep' "$step_header"
+grep -Fq 'normalizedStartTime:' "$step_header"
+grep -Fq 'updateEnabled:(BOOL)enabled minStep:(NSInteger)minStep maxStep:(NSInteger)maxStep mode:(AFStepSimulatorMode)mode startTime:(NSString * _Nullable)startTime;' "$step_header"
+grep -Fq 'AFStepSimulatorStartTimeKey = @"afStepSimulatorStartTime"' "$step_file"
+grep -Fq 'return self.switchEffectivelyEnabled && self.startTimeReached;' "$step_file"
+grep -Fq 'return nowMinutes >= startMinutes;' "$step_file"
+
+echo "[2/4] Checking Step Simulator Daily First-Lock Fixed Behavior..."
+grep -Fq 'AFStepSimulatorLastStepKey = @"afStepSimulatorLastStep"' "$step_file"
+grep -Fq 'AFStepSimulatorLastStepDateKey = @"afStepSimulatorLastStepDate"' "$step_file"
+grep -Fq 'recordSimulatedStepLocked:' "$step_file"
+grep -Fq 'if (self.lastSimulatedStep >= self.minStep && self.lastSimulatedStep <= self.maxStep)' "$step_file"
+grep -Fq 'return self.lastSimulatedStep;' "$step_file"
+
+echo "[3/4] Checking Per-Account Key Registration & UI Controls..."
+grep -Fq '@"afStepSimulatorStartTime"' "$manager_file"
+grep -Fq '@"afStepSimulatorLastStep"' "$manager_file"
+grep -Fq '@"afStepSimulatorLastStepDate"' "$manager_file"
+grep -Fq 'startTimePicker' "$entry_file"
+grep -Fq '开始生效时间' "$entry_file"
+grep -Fq '@"10:00"' "$entry_file"
+grep -Fq '@"18:00"' "$entry_file"
+grep -Fq '@"20:00"' "$entry_file"
+grep -Fq '等待 %@ 生效' "$entry_file"
+grep -Fq '当日随机' "$entry_file"
+
+echo "[4/4] Checking Version 3.3.6 Consistency..."
+grep -Fq 'VERSION := v3.3.6' "$makefile"
+grep -Fq 'AntForestPort v3.3.6' "$entry_file"
+grep -Fq '当前版本：v3.3.6' "$entry_file"
+grep -Fq 'AntForestPort-Ocean 收取日志（v3.3.6）' "$entry_file"
+
+echo "✅ All Step Simulator Start-Time, Daily Lock & v3.3.6 checks passed!"

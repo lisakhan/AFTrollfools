@@ -45,6 +45,7 @@ NS_ASSUME_NONNULL_BEGIN
 @property (assign, nonatomic) BOOL enableGlobalAutomation; // 全局自动化总开关（默认关闭，控制所有自动任务与步数模拟）
 @property (assign, nonatomic) BOOL enableProbeLogging; // H5 探针抓包独立开关（仅当总开关关闭时允许启用）
 @property (assign, nonatomic) NSTimeInterval taskIntervalSeconds; // 顺序排队任务间的等待间隔（秒，3~60，默认8）
+@property (assign, nonatomic) NSTimeInterval subTaskIntervalSeconds; // 大任务内部小任务间的等待间隔（秒，3~20，默认3，执行时附加 0~0.8s 随机抖动）
 @property (nonatomic, copy, readonly, nullable) NSString *activeProfileUserId; // 当前生效的账号隔离命名空间 UID
 @property (nonatomic, copy, readonly, nullable) NSString *currentSerialTaskName; // 当前正在执行的顺序任务名
 @property (nonatomic, readonly) BOOL isSerialQueueRunning; // 单轨串行队列运行状态
@@ -233,6 +234,7 @@ NS_ASSUME_NONNULL_BEGIN
 -(BOOL)setGlobalAutomationEnabled:(BOOL)enabled triggerImmediateScan:(BOOL)triggerScan;
 -(BOOL)setProbeLoggingEnabled:(BOOL)enabled;
 -(void)pauseAllAutomations;
+-(NSTimeInterval)nextSubTaskDelayWithExtraMin:(NSTimeInterval)extraMin;
 -(void)syncTimersWithGlobalSwitch;
 -(void)enqueueSerialTaskWithId:(NSString *)taskId
                           name:(NSString *)displayName

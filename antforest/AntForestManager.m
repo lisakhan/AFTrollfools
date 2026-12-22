@@ -322,6 +322,7 @@ dispatch_queue_t globalSerialQueueTest;
         afSerialTaskQueue = [NSMutableArray array];
         afThrottleTimes = [NSMutableDictionary dictionary];
         afm.taskIntervalSeconds = 8.0;
+        afm.subTaskIntervalSeconds = 3.0;
         afm.rewardTaskStartTime = @"07:00";
         [afm ensureBackgroundPulseTimer];
         
@@ -3535,7 +3536,7 @@ static NSMutableSet<NSString *> *sFarmAltAttemptedKeys = nil;
                                    name:@"保护地页面·任务与领奖"
                             isBusyBlock:^BOOL { return vitalityTaskRunning; }
                           minObserveSec:2.5
-                             timeoutSec:45.0
+                             timeoutSec:[self scaledSerialTimeout:45.0]
                              startBlock:^{
                                  [weakSelf queryMonopolyTaskListWithForce:YES];
                                  [weakSelf claimAllVisibleMonopolyRewardsOnWebView];
@@ -3547,7 +3548,7 @@ static NSMutableSet<NSString *> *sFarmAltAttemptedKeys = nil;
                                    name:@"AI摸鱼页面·任务与领奖"
                             isBusyBlock:^BOOL { return vitalityTaskRunning; }
                           minObserveSec:2.5
-                             timeoutSec:45.0
+                             timeoutSec:[self scaledSerialTimeout:45.0]
                              startBlock:^{
                                  [weakSelf queryAIFishTaskListWithForce:YES];
                                  [weakSelf claimAllVisibleAIFishRewardsOnWebView];
@@ -3563,7 +3564,7 @@ static NSMutableSet<NSString *> *sFarmAltAttemptedKeys = nil;
                                    name:@"芭芭农场页面·任务与领奖"
                             isBusyBlock:^BOOL { return vitalityTaskRunning; }
                           minObserveSec:2.5
-                             timeoutSec:50.0
+                             timeoutSec:[self scaledSerialTimeout:50.0]
                              startBlock:^{
                                  [weakSelf queryFarmTaskListWithForce:YES];
                                  [weakSelf claimAllVisibleFarmRewardsOnWebView];
@@ -3580,7 +3581,7 @@ static NSMutableSet<NSString *> *sFarmAltAttemptedKeys = nil;
                                    name:@"神奇海洋页面·任务列表"
                             isBusyBlock:^BOOL { return vitalityTaskRunning; }
                           minObserveSec:2.5
-                             timeoutSec:50.0
+                             timeoutSec:[self scaledSerialTimeout:50.0]
                              startBlock:^{
                                  [weakSelf queryOceanTaskListWithForce:YES];
                              }];
@@ -3591,7 +3592,7 @@ static NSMutableSet<NSString *> *sFarmAltAttemptedKeys = nil;
                                    name:@"领奖励页面·任务与签到"
                             isBusyBlock:^BOOL { return vitalityTaskRunning || sVitalityRefreshPending; }
                           minObserveSec:2.5
-                             timeoutSec:60.0
+                             timeoutSec:[self scaledSerialTimeout:60.0]
                              startBlock:^{
                                  [weakSelf queryVitalityTaskListWithForce:YES];
                                  [weakSelf claimAllVisibleRewardTaskRewardsOnWebView];
@@ -6957,14 +6958,16 @@ static void silentlyPrefetchTaskUrl(NSString *jumpUrl) {
                     [self recordStage:[NSString stringWithFormat:@"%@：正在获取签到实体并执行每日签到...", scenePrefix]];
                     [self signVitalityTask:@"" sceneCode:signScene];
                     [self queryVitalityTaskListWithForce:YES];
-                    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                    double signInitDelay = [self nextSubTaskDelayWithExtraMin:3.0];
+                    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(signInitDelay * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
                         [self executeNextVitalityTask];
                     });
                     return;
                 }
                 [self recordStage:[NSString stringWithFormat:@"%@：正在完成每日签到...", scenePrefix]];
                 [self signVitalityTask:signId sceneCode:signScene];
-                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                double signNextDelay = [self nextSubTaskDelayWithExtraMin:0.0];
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(signNextDelay * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
                     [self executeNextVitalityTask];
                 });
                 return;
@@ -7043,7 +7046,7 @@ static void silentlyPrefetchTaskUrl(NSString *jumpUrl) {
                             }
                         } @catch (NSException *e) {}
                         
-                        double delayAfter = 1.2 + (arc4random_uniform(500) / 1000.0);
+                        double delayAfter = [self nextSubTaskDelayWithExtraMin:0.0];
                         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delayAfter * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
                             if (isMulti && taskKey.length) {
                                 @synchronized(self) {
@@ -7138,10 +7141,8 @@ static void silentlyPrefetchTaskUrl(NSString *jumpUrl) {
                 [self receiveVitalityTaskAward:taskType sceneCode:sceneCode taskTitle:displayTitle awardName:awardName];
             }
             
-            double delaySec = 1.0 + (arc4random_uniform(800) / 1000.0);
-            if ([action isEqualToString:@"finish"] || [action isEqualToString:@"thirdparty_jump"] || [action isEqualToString:@"game_link"]) {
-                delaySec = 2.5 + (arc4random_uniform(500) / 1000.0);
-            }
+            double minExtra = ([action isEqualToString:@"finish"] || [action isEqualToString:@"thirdparty_jump"] || [action isEqualToString:@"game_link"]) ? 2.5 : 0.0;
+            double delaySec = [self nextSubTaskDelayWithExtraMin:minExtra];
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delaySec * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
                 if (isMultiIncomplete && taskKey.length) {
                     @synchronized(self) {
@@ -9970,6 +9971,7 @@ static NSInteger extractTaskBrowseSeconds(NSDictionary *baseInfo, NSDictionary *
     initDailyTaskCache();
     
     NSInteger taskDelayIndex = 0;
+    double manorCursorDelay = 0.0;
     NSInteger manorClaimedCount = 0;
     NSInteger manorTotalCount = 0;
     NSInteger manorDoneCount = 0;
@@ -10076,7 +10078,9 @@ static NSInteger extractTaskBrowseSeconds(NSDictionary *baseInfo, NSDictionary *
                     NSString *tBizKey = [bizKey copy];
                     NSString *tUrl = [manorJumpUrl copy];
                     NSString *tScene = ([task[@"sceneCode"] isKindOfClass:NSString.class] && [task[@"sceneCode"] length]) ? [task[@"sceneCode"] copy] : @"ANTFARM_FOOD_TASK";
-                    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)((taskDelayIndex * 2200 + 600) * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
+                    manorCursorDelay = (taskDelayIndex == 0) ? 0.6 : (manorCursorDelay + [self nextSubTaskDelayWithExtraMin:2.2]);
+                    double tpDelaySec = manorCursorDelay;
+                    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(tpDelaySec * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
                         [self recordStage:[NSString stringWithFormat:@"蚂蚁庄园：正在提交跨端跳转回调“%@”...", tTitle]];
                         [self submitThirdPartyJumpMtopForJumpUrl:tUrl sceneCode:tScene taskType:tBizKey taskTitle:tTitle bridge:[self effectiveManorBridge]];
                     });
@@ -10097,7 +10101,7 @@ static NSInteger extractTaskBrowseSeconds(NSDictionary *baseInfo, NSDictionary *
                 continue;
             }
             
-            // 针对 VIEW 或 TRIGGER 模式的纯端内安全浏览任务进行低频串行触发（间隔 1.8 秒，单轮最多 4 个，杜绝风控）
+            // 针对 VIEW 或 TRIGGER 模式的纯端内安全浏览任务进行低频串行触发（按用户设置子任务间隔 + 随机抖动，单轮最多 4 个，杜绝风控）
             if ([mode isEqualToString:@"VIEW"] || [mode isEqualToString:@"TRIGGER"]) {
                 if (taskDelayIndex >= 4) continue;
                 NSString *taskKey = [NSString stringWithFormat:@"ANTFARM_FOOD_TASK:%@", bizKey];
@@ -10106,7 +10110,9 @@ static NSInteger extractTaskBrowseSeconds(NSDictionary *baseInfo, NSDictionary *
                     saveDailyTaskCache();
                     NSString *tTitle = [title copy];
                     NSString *tBizKey = [bizKey copy];
-                    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)((taskDelayIndex * 1800 + 500) * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
+                    manorCursorDelay = (taskDelayIndex == 0) ? 0.5 : (manorCursorDelay + [self nextSubTaskDelayWithExtraMin:0.0]);
+                    double viewDelaySec = manorCursorDelay;
+                    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(viewDelaySec * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
                         [self recordStage:[NSString stringWithFormat:@"蚂蚁庄园：正在完成浏览任务“%@”...", tTitle]];
                         [self doManorFarmTaskWithBizKey:tBizKey];
                     });
@@ -10118,8 +10124,9 @@ static NSInteger extractTaskBrowseSeconds(NSDictionary *baseInfo, NSDictionary *
     
     // 如果有触发的任务，延时后重新查询任务列表，以便自动检测到 FINISHED 并领取饲料入包
     if (taskDelayIndex > 0) {
-        int64_t refreshDelay = (int64_t)((taskDelayIndex * 2200 + 3500) * NSEC_PER_MSEC);
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, refreshDelay), dispatch_get_main_queue(), ^{
+        double refreshDelaySec = manorCursorDelay + 3.5;
+        sManorActionInFlightUntil = MAX(sManorActionInFlightUntil, [[NSDate date] timeIntervalSince1970] + refreshDelaySec + 1.5);
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(refreshDelaySec * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
             [self queryManorFarmTasksWithForce:YES];
         });
     } else if (manorClaimedCount == 0 && manorTotalCount > 0) {
@@ -10772,7 +10779,8 @@ static BOOL isSafeManorDrawTask(NSString *bizKey, NSString *title, NSString *des
     PSDJsBridge *bridge = [self effectiveManorBridge];
     if (!bridge) return;
     NSTimeInterval now = [[NSDate date] timeIntervalSince1970];
-    if (sManorDrawRunning && (now - sManorDrawStartedAt < 145.0)) return;
+    NSTimeInterval drawWatchdog = [self scaledSerialTimeout:140.0];
+    if (sManorDrawRunning && (now - sManorDrawStartedAt < (drawWatchdog + 5.0))) return;
     if (now - sLastManorDrawMachineRunAt < 900.0) return;
     sLastManorDrawMachineRunAt = now;
     sManorDrawRunning = YES;
@@ -10792,8 +10800,8 @@ static BOOL isSafeManorDrawTask(NSString *bizKey, NSString *title, NSString *des
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         [self queryManorDrawTaskListForScene:@"ANTFARM_DAILY_DRAW_TASK"];
     });
-    // 安全看门狗：最多 140 秒强制释放装扮抽抽乐串行锁，防止网络丢包阻塞后续模块
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(140.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+    // 安全看门狗：按子任务间隔自适应放宽，防止网络丢包阻塞后续模块
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(drawWatchdog * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         if (sManorDrawRunning && sManorDrawRunToken == myToken) {
             sManorDrawRunning = NO;
         }
@@ -10842,7 +10850,7 @@ static BOOL isSafeManorDrawTask(NSString *bizKey, NSString *title, NSString *des
         // 第 1 步：已完成待领奖的优先领奖
         if ([status isEqualToString:@"FINISHED"] || [status isEqualToString:@"TO_RECEIVE"] || [status isEqualToString:@"CAN_RECEIVE"]) {
             claimedCount++;
-            cursorDelay += 0.7;
+            cursorDelay += (cursorDelay <= 0.01) ? 0.7 : [self nextSubTaskDelayWithExtraMin:0.0];
             double cDelay = cursorDelay;
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(cDelay * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
                 [self receiveManorDrawTaskAward:taskId awardType:awardType taskSceneCode:taskSceneCode title:title];
@@ -10871,7 +10879,7 @@ static BOOL isSafeManorDrawTask(NSString *bizKey, NSString *title, NSString *des
         todoScheduled++;
         BOOL useFinishTask = ([taskId containsString:@"SHANGYEHUA"] || ([title containsString:@"玩"] && [desc containsString:@"玩"] && [desc containsString:@"s"]));
         for (NSInteger roundIdx = 0; roundIdx < allowedRounds; roundIdx++) {
-            cursorDelay += (roundIdx == 0 ? 2.2 : 3.8) + (arc4random_uniform(700) / 1000.0);
+            cursorDelay += [self nextSubTaskDelayWithExtraMin:(roundIdx == 0 ? 0.0 : 3.8)];
             double roundDelay = cursorDelay;
             NSString *progressSuffix = (rightsTimesLimit > 1) ? [NSString stringWithFormat:@" (%ld/%ld)", (long)(rightsTimes + roundIdx + 1), (long)rightsTimesLimit] : @"";
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(roundDelay * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
@@ -10902,6 +10910,9 @@ static BOOL isSafeManorDrawTask(NSString *bizKey, NSString *title, NSString *des
     // 1. 若本轮有实际做任务或领奖且复刷轮次 < 2（最多连续 3 轮），自动再次拉取本池列表以捕捉做完旧任务后新解锁的新任务；
     // 2. 若本池已全部做完或达到复刷上限，则查本池最终累计次数（日常池结束后由此衔接启动 IP 池，IP 池结束后释放串行锁）
     NSInteger currentPass = isIP ? sManorDrawIpPass : sManorDrawDailyPass;
+    if (claimedCount > 0 || todoScheduled > 0) {
+        sManorActionInFlightUntil = MAX(sManorActionInFlightUntil, [[NSDate date] timeIntervalSince1970] + cursorDelay + 3.5);
+    }
     if ((claimedCount > 0 || todoScheduled > 0) && currentPass < 2) {
         if (isIP) sManorDrawIpPass++;
         else sManorDrawDailyPass++;
@@ -12978,7 +12989,8 @@ static BOOL afGbIsHardBlockedTask(NSString *cfgType, NSString *taskId, NSString 
         }
     }
     
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(nextDelay * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+    double effectiveDelay = [self nextSubTaskDelayWithExtraMin:nextDelay];
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(effectiveDelay * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         [self executeNextGoldenBeanTask];
     });
 }
@@ -16676,6 +16688,7 @@ static NSArray<NSString *> *afAllPerUserLegacyKeys(void) {
             @"enableGlobalAutomation",
             @"enableProbeLogging",
             @"taskIntervalSeconds",
+            @"subTaskIntervalSeconds",
             // 森林收取与定时器配置
             @"enableAutoCollect",
             @"enableSelfCollect",
@@ -16714,6 +16727,9 @@ static NSArray<NSString *> *afAllPerUserLegacyKeys(void) {
             @"afStepSimulatorMin",
             @"afStepSimulatorMax",
             @"afStepSimulatorMode",
+            @"afStepSimulatorStartTime",
+            @"afStepSimulatorLastStep",
+            @"afStepSimulatorLastStepDate",
             // 账户统计、日志与好友缓存
             @"lastKnownUserId",
             @"totalCollectedEnergy",
@@ -17156,6 +17172,10 @@ static NSArray<NSString *> *afAllPerUserLegacyKeys(void) {
     if (savedIntervalSec < 3) savedIntervalSec = 3;
     if (savedIntervalSec > 60) savedIntervalSec = 60;
     self.taskIntervalSeconds = (NSTimeInterval)savedIntervalSec;
+    NSInteger savedSubIntervalSec = [self userIntegerForKey:@"subTaskIntervalSeconds" defaultValue:3];
+    if (savedSubIntervalSec < 3) savedSubIntervalSec = 3;
+    if (savedSubIntervalSec > 20) savedSubIntervalSec = 20;
+    self.subTaskIntervalSeconds = (NSTimeInterval)savedSubIntervalSec;
 
     // 各功能子开关与名单配置（全部独立绑定当前 userId）
     self.enableAutoCollect = [self userBoolForKey:@"enableAutoCollect" defaultValue:NO];
@@ -17347,7 +17367,7 @@ static NSArray<NSString *> *afAllPerUserLegacyKeys(void) {
         }
         [self syncTimersWithGlobalSwitch];
         [[AFStepSimulator shared] syncWithGlobalAutomationState];
-        [self recordStage:[NSString stringWithFormat:@"总控 · 自动化总开关已开启（单轨顺序执行，任务间隔 %lds）", (long)self.taskIntervalSeconds]];
+        [self recordStage:[NSString stringWithFormat:@"总控 · 自动化总开关已开启（单轨顺序执行，大任务间隔 %lds，子任务间隔 %lds）", (long)self.taskIntervalSeconds, (long)self.subTaskIntervalSeconds]];
         if (triggerScan) {
             [self probeAndRestoreBridges];
             if (self.jsBridge || self.oceanBridge || self.manorBridge || self.farmBridge) {
@@ -17691,6 +17711,18 @@ static NSArray<NSString *> *afAllPerUserLegacyKeys(void) {
     });
 }
 
+- (NSTimeInterval)nextSubTaskDelayWithExtraMin:(NSTimeInterval)extraMin {
+    NSTimeInterval base = MAX(3.0, MIN(20.0, self.subTaskIntervalSeconds > 0 ? self.subTaskIntervalSeconds : 3.0));
+    double jitter = (double)arc4random_uniform(801) / 1000.0;
+    return MAX(base, extraMin) + jitter;
+}
+
+- (NSTimeInterval)scaledSerialTimeout:(NSTimeInterval)baseTimeout {
+    NSTimeInterval subSec = MAX(3.0, MIN(20.0, self.subTaskIntervalSeconds > 0 ? self.subTaskIntervalSeconds : 3.0));
+    double scale = MAX(1.0, subSec / 3.0);
+    return MIN(600.0, ceil(baseTimeout * scale));
+}
+
 - (void)enqueueManorSerialStepsIncludeActiveTasks:(BOOL)includeActiveTasks {
     if (!self.enableGlobalAutomation || !self.enableAutoManor) return;
     if (!self.manorBridge && !self.jsBridge) return;
@@ -17743,7 +17775,7 @@ static NSArray<NSString *> *afAllPerUserLegacyKeys(void) {
                              name:@"蚂蚁庄园·饲料任务"
                       isBusyBlock:manorBusy
                     minObserveSec:2.5
-                       timeoutSec:30.0
+                       timeoutSec:[self scaledSerialTimeout:30.0]
                        startBlock:^{
                            [weakSelf queryManorFarmTasks];
                        }];
@@ -17755,7 +17787,7 @@ static NSArray<NSString *> *afAllPerUserLegacyKeys(void) {
                           return sManorDrawRunning || (now < sManorActionInFlightUntil);
                       }
                     minObserveSec:2.5
-                       timeoutSec:50.0
+                       timeoutSec:[self scaledSerialTimeout:50.0]
                        startBlock:^{
                            [weakSelf runManorDrawMachineBackground];
                        }];
@@ -17973,7 +18005,7 @@ static NSArray<NSString *> *afAllPerUserLegacyKeys(void) {
                               return sGbRunning || sGbTaskQueueRunning;
                           }
                         minObserveSec:2.5
-                           timeoutSec:180.0
+                           timeoutSec:[self scaledSerialTimeout:180.0]
                            startBlock:^{
                                [weakSelf runGoldenBeanAutomationWithForce:YES];
                            }];
@@ -17986,7 +18018,7 @@ static NSArray<NSString *> *afAllPerUserLegacyKeys(void) {
                               return vitalityTaskRunning || sVitalityRefreshPending;
                           }
                         minObserveSec:2.5
-                           timeoutSec:120.0
+                           timeoutSec:[self scaledSerialTimeout:120.0]
                            startBlock:^{
                                [weakSelf queryFarmTaskListWithForce:YES];
                            }];
@@ -17999,7 +18031,7 @@ static NSArray<NSString *> *afAllPerUserLegacyKeys(void) {
                               return vitalityTaskRunning || sVitalityRefreshPending;
                           }
                         minObserveSec:2.5
-                           timeoutSec:120.0
+                           timeoutSec:[self scaledSerialTimeout:120.0]
                            startBlock:^{
                                [weakSelf queryVitalityTaskListWithForce:YES];
                            }];
@@ -18010,7 +18042,7 @@ static NSArray<NSString *> *afAllPerUserLegacyKeys(void) {
                               return vitalityTaskRunning;
                           }
                         minObserveSec:2.0
-                           timeoutSec:60.0
+                           timeoutSec:[self scaledSerialTimeout:60.0]
                            startBlock:^{
                                [weakSelf queryLotteryTaskListWithForce:YES];
                            }];
@@ -18021,7 +18053,7 @@ static NSArray<NSString *> *afAllPerUserLegacyKeys(void) {
                               return vitalityTaskRunning;
                           }
                         minObserveSec:2.0
-                           timeoutSec:60.0
+                           timeoutSec:[self scaledSerialTimeout:60.0]
                            startBlock:^{
                                [weakSelf queryLeyuanTaskListWithForce:YES];
                            }];
@@ -18076,7 +18108,7 @@ static NSArray<NSString *> *afAllPerUserLegacyKeys(void) {
                               return vitalityTaskRunning;
                           }
                         minObserveSec:2.5
-                           timeoutSec:60.0
+                           timeoutSec:[self scaledSerialTimeout:60.0]
                            startBlock:^{
                                [weakSelf queryMonopolyTaskListWithForce:YES];
                            }];
@@ -18111,7 +18143,7 @@ static NSArray<NSString *> *afAllPerUserLegacyKeys(void) {
                               return vitalityTaskRunning;
                           }
                         minObserveSec:2.5
-                           timeoutSec:60.0
+                           timeoutSec:[self scaledSerialTimeout:60.0]
                            startBlock:^{
                                [weakSelf queryOceanTaskListWithForce:YES];
                            }];
@@ -18137,7 +18169,7 @@ static NSArray<NSString *> *afAllPerUserLegacyKeys(void) {
                               return vitalityTaskRunning;
                           }
                         minObserveSec:2.5
-                           timeoutSec:60.0
+                           timeoutSec:[self scaledSerialTimeout:60.0]
                            startBlock:^{
                                [weakSelf queryAIFishTaskListWithForce:YES];
                            }];
@@ -18150,7 +18182,7 @@ static NSArray<NSString *> *afAllPerUserLegacyKeys(void) {
                               return vitalityTaskRunning;
                           }
                         minObserveSec:2.5
-                           timeoutSec:60.0
+                           timeoutSec:[self scaledSerialTimeout:60.0]
                            startBlock:^{
                                [weakSelf queryDodoTaskListWithForce:YES];
                            }];
@@ -18231,7 +18263,7 @@ static NSArray<NSString *> *afAllPerUserLegacyKeys(void) {
         [self recordStage:[NSString stringWithFormat:@"调度 · 串行队列执行中（%@），跳过重复触发（%@）", self.currentSerialTaskName ?: @"进行中", reason ?: @"巡检"]];
         return;
     }
-    [self recordStage:[NSString stringWithFormat:@"调度 · 开始单轨顺序排队（%@，间隔 %lds）", reason ?: @"常规巡检", (long)self.taskIntervalSeconds]];
+    [self recordStage:[NSString stringWithFormat:@"调度 · 开始单轨顺序排队（%@，大任务 %lds / 子任务 %lds）", reason ?: @"常规巡检", (long)self.taskIntervalSeconds, (long)self.subTaskIntervalSeconds]];
     [self afEnqueueCycleStepsWithRush:isRush];
 }
 

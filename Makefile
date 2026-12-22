@@ -1,6 +1,6 @@
 SDK := $(shell xcrun --sdk iphoneos --show-sdk-path)
 CLANG := $(shell xcrun --sdk iphoneos --find clang)
-VERSION := v3.3.5
+VERSION := v3.3.6
 TARGET := build/AntForestPort-$(VERSION).dylib
 IOS14_TARGET := build/AntForestPort-$(VERSION)-iOS14.dylib
 SOURCES := PortEntry.m antforest/AntForestManager.m antforest/StepSimulator.m antforest/DebugTool/Tool.m antforest/DebugTool/UIView+Toast.m
@@ -24,6 +24,8 @@ test:
 	sh tests/check_auto_revive_paths.sh
 	sh tests/check_global_probe_multiuser_serial.sh
 	sh tests/check_watering_bubble_separation.sh
+	sh tests/check_step_simulator_schedule_monotonic.sh
+	sh tests/check_subtask_interval.sh
 
 $(TARGET): $(SOURCES)
 	@mkdir -p build

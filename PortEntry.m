@@ -1299,6 +1299,8 @@ static void installEarnEnergyCollector(id controller) {
 @interface AntForestTaskIntervalPanel : UIViewController
 @property (nonatomic, strong) UISlider *slider;
 @property (nonatomic, strong) UILabel *valueLabel;
+@property (nonatomic, strong) UISlider *subTaskSlider;
+@property (nonatomic, strong) UILabel *subTaskValueLabel;
 @end
 
 @interface AntForestStepSimulatorPanel : UIViewController
@@ -1306,6 +1308,8 @@ static void installEarnEnergyCollector(id controller) {
 @property (nonatomic, strong) UILabel *enabledDetailLabel;
 @property (nonatomic, strong) UITextField *minField;
 @property (nonatomic, strong) UITextField *maxField;
+@property (nonatomic, strong) UIDatePicker *startTimePicker;
+@property (nonatomic, strong) NSArray<UIButton *> *startTimePresetButtons;
 @property (nonatomic, strong) UISegmentedControl *modeControl;
 @property (nonatomic, strong) UILabel *statusLabel;
 @end
@@ -1434,40 +1438,132 @@ static void installEarnEnergyCollector(id controller) {
 - (void)viewDidLoad {
     [super viewDidLoad];
     self.view.backgroundColor = UIColor.systemBackgroundColor;
+
+    UIScrollView *scrollView = [[UIScrollView alloc] init];
+    scrollView.alwaysBounceVertical = YES;
+    scrollView.translatesAutoresizingMaskIntoConstraints = NO;
+    [self.view addSubview:scrollView];
+
+    UIView *contentView = [[UIView alloc] init];
+    contentView.translatesAutoresizingMaskIntoConstraints = NO;
+    [scrollView addSubview:contentView];
+
     UIButton *backButton = [UIButton buttonWithType:UIButtonTypeSystem];
     [backButton setTitle:@"返回" forState:UIControlStateNormal];
     backButton.titleLabel.font = [UIFont systemFontOfSize:16 weight:UIFontWeightRegular];
     backButton.translatesAutoresizingMaskIntoConstraints = NO;
     [backButton addAction:[UIAction actionWithHandler:^(__unused UIAction *action) { [self dismissViewControllerAnimated:YES completion:nil]; }] forControlEvents:UIControlEventTouchUpInside];
-    UILabel *title = [[UILabel alloc] init]; title.text = @"任务排队等待间隔"; title.font = [UIFont boldSystemFontOfSize:20]; title.translatesAutoresizingMaskIntoConstraints = NO;
-    UILabel *hint = [[UILabel alloc] init]; hint.text = @"所有自动化任务均严格单轨顺序执行（无并行）。设置相邻两个任务之间的冷却等待时长（3~60 秒，默认 8 秒）。"; hint.font = [UIFont systemFontOfSize:13]; hint.textColor = UIColor.secondaryLabelColor; hint.numberOfLines = 0; hint.textAlignment = NSTextAlignmentCenter; hint.translatesAutoresizingMaskIntoConstraints = NO;
+
+    UILabel *title = [[UILabel alloc] init]; title.text = @"任务排队与子任务间隔"; title.font = [UIFont boldSystemFontOfSize:19]; title.translatesAutoresizingMaskIntoConstraints = NO;
+
+    UILabel *section1Title = [[UILabel alloc] init]; section1Title.text = @"大任务排队间隔"; section1Title.font = [UIFont systemFontOfSize:15 weight:UIFontWeightSemibold]; section1Title.translatesAutoresizingMaskIntoConstraints = NO;
+    UILabel *hint = [[UILabel alloc] init]; hint.text = @"相邻两个大模块（如森林、庄园、农场、寻宝等）之间的冷却等待时长（3～60 秒，默认 8 秒）。"; hint.font = [UIFont systemFontOfSize:12]; hint.textColor = UIColor.secondaryLabelColor; hint.numberOfLines = 0; hint.translatesAutoresizingMaskIntoConstraints = NO;
     UISlider *slider = [[UISlider alloc] init]; slider.minimumValue = 3; slider.maximumValue = 60; slider.translatesAutoresizingMaskIntoConstraints = NO;
     self.slider = slider;
-    UILabel *value = [[UILabel alloc] init]; value.font = [UIFont systemFontOfSize:18 weight:UIFontWeightSemibold]; value.textColor = [UIColor colorWithRed:0.07 green:0.31 blue:0.18 alpha:1.0]; value.translatesAutoresizingMaskIntoConstraints = NO;
+    UILabel *value = [[UILabel alloc] init]; value.font = [UIFont monospacedDigitSystemFontOfSize:16 weight:UIFontWeightSemibold]; value.textColor = [UIColor colorWithRed:0.07 green:0.31 blue:0.18 alpha:1.0]; value.translatesAutoresizingMaskIntoConstraints = NO;
     self.valueLabel = value;
+
+    UIView *divider = [[UIView alloc] init]; divider.backgroundColor = UIColor.systemGray5Color; divider.translatesAutoresizingMaskIntoConstraints = NO;
+
+    UILabel *section2Title = [[UILabel alloc] init]; section2Title.text = @"子任务执行间隔"; section2Title.font = [UIFont systemFontOfSize:15 weight:UIFontWeightSemibold]; section2Title.translatesAutoresizingMaskIntoConstraints = NO;
+    UILabel *subHint = [[UILabel alloc] init]; subHint.text = @"大任务内部相邻小任务之间的等待时长（3～20 秒，默认 3 秒，实际执行附加 +0～0.8s 随机抖动）；覆盖森林寻宝、绿洲乐园、AI摸鱼、蚂蚁庄园、芭芭农场、金豆夺宝、神奇海洋与保护地。"; subHint.font = [UIFont systemFontOfSize:12]; subHint.textColor = UIColor.secondaryLabelColor; subHint.numberOfLines = 0; subHint.translatesAutoresizingMaskIntoConstraints = NO;
+    UISlider *subSlider = [[UISlider alloc] init]; subSlider.minimumValue = 3; subSlider.maximumValue = 20; subSlider.translatesAutoresizingMaskIntoConstraints = NO;
+    self.subTaskSlider = subSlider;
+    UILabel *subValue = [[UILabel alloc] init]; subValue.font = [UIFont monospacedDigitSystemFontOfSize:16 weight:UIFontWeightSemibold]; subValue.textColor = [UIColor colorWithRed:0.07 green:0.31 blue:0.18 alpha:1.0]; subValue.translatesAutoresizingMaskIntoConstraints = NO;
+    self.subTaskValueLabel = subValue;
+
     __weak typeof(self) weakSelf = self;
     [slider addAction:[UIAction actionWithHandler:^(__unused UIAction *action) {
         weakSelf.slider.value = roundf(weakSelf.slider.value);
         [weakSelf updateValueLabel];
     }] forControlEvents:UIControlEventValueChanged];
-    UIButton *save = [UIButton buttonWithType:UIButtonTypeSystem]; [save setTitle:@"保存" forState:UIControlStateNormal]; save.titleLabel.font = [UIFont systemFontOfSize:17 weight:UIFontWeightSemibold]; save.translatesAutoresizingMaskIntoConstraints = NO;
+    [subSlider addAction:[UIAction actionWithHandler:^(__unused UIAction *action) {
+        weakSelf.subTaskSlider.value = roundf(weakSelf.subTaskSlider.value);
+        [weakSelf updateValueLabel];
+    }] forControlEvents:UIControlEventValueChanged];
+
+    UIButton *save = [UIButton buttonWithType:UIButtonTypeSystem];
+    [save setTitle:@"保存设置" forState:UIControlStateNormal];
+    save.titleLabel.font = [UIFont systemFontOfSize:16 weight:UIFontWeightSemibold];
+    save.backgroundColor = [UIColor colorWithRed:0.07 green:0.31 blue:0.18 alpha:1.0];
+    [save setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
+    save.layer.cornerRadius = 12;
+    save.translatesAutoresizingMaskIntoConstraints = NO;
     [save addAction:[UIAction actionWithHandler:^(__unused UIAction *action) {
         NSInteger sec = MAX(3, MIN(60, lroundf(weakSelf.slider.value)));
+        NSInteger subSec = MAX(3, MIN(20, lroundf(weakSelf.subTaskSlider.value)));
         AntForestManager *manager = AntForestManager.sharedInstance;
         manager.taskIntervalSeconds = (NSTimeInterval)sec;
+        manager.subTaskIntervalSeconds = (NSTimeInterval)subSec;
         [manager setUserInteger:sec forKey:@"taskIntervalSeconds"];
-        [manager recordStage:[NSString stringWithFormat:@"总控 · 任务排队等待间隔已设置为 %ld 秒", (long)sec]];
+        [manager setUserInteger:subSec forKey:@"subTaskIntervalSeconds"];
+        [manager recordStage:[NSString stringWithFormat:@"总控 · 任务间隔已保存：大任务 %ld 秒，子任务 %ld 秒（+0~0.8s 抖动）", (long)sec, (long)subSec]];
         [[NSNotificationCenter defaultCenter] postNotificationName:@"AntForestGlobalStateChanged" object:manager];
         [weakSelf dismissViewControllerAnimated:YES completion:nil];
     }] forControlEvents:UIControlEventTouchUpInside];
-    [self.view addSubview:backButton]; [self.view addSubview:title]; [self.view addSubview:hint]; [self.view addSubview:slider]; [self.view addSubview:value]; [self.view addSubview:save];
+
+    [contentView addSubview:backButton];
+    [contentView addSubview:title];
+    [contentView addSubview:section1Title];
+    [contentView addSubview:value];
+    [contentView addSubview:hint];
+    [contentView addSubview:slider];
+    [contentView addSubview:divider];
+    [contentView addSubview:section2Title];
+    [contentView addSubview:subValue];
+    [contentView addSubview:subHint];
+    [contentView addSubview:subSlider];
+    [contentView addSubview:save];
+
     [NSLayoutConstraint activateConstraints:@[
-        [title.topAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.topAnchor constant:20], [title.centerXAnchor constraintEqualToAnchor:self.view.centerXAnchor],
-        [backButton.centerYAnchor constraintEqualToAnchor:title.centerYAnchor], [backButton.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor constant:20],
-        [hint.topAnchor constraintEqualToAnchor:title.bottomAnchor constant:12], [hint.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor constant:24], [hint.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor constant:-24],
-        [value.topAnchor constraintEqualToAnchor:hint.bottomAnchor constant:18], [value.centerXAnchor constraintEqualToAnchor:self.view.centerXAnchor],
-        [slider.topAnchor constraintEqualToAnchor:value.bottomAnchor constant:20], [slider.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor constant:28], [slider.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor constant:-28],
-        [save.topAnchor constraintEqualToAnchor:slider.bottomAnchor constant:24], [save.centerXAnchor constraintEqualToAnchor:self.view.centerXAnchor],
+        [scrollView.topAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.topAnchor],
+        [scrollView.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor],
+        [scrollView.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor],
+        [scrollView.bottomAnchor constraintEqualToAnchor:self.view.bottomAnchor],
+
+        [contentView.topAnchor constraintEqualToAnchor:scrollView.contentLayoutGuide.topAnchor],
+        [contentView.leadingAnchor constraintEqualToAnchor:scrollView.contentLayoutGuide.leadingAnchor],
+        [contentView.trailingAnchor constraintEqualToAnchor:scrollView.contentLayoutGuide.trailingAnchor],
+        [contentView.bottomAnchor constraintEqualToAnchor:scrollView.contentLayoutGuide.bottomAnchor],
+        [contentView.widthAnchor constraintEqualToAnchor:scrollView.frameLayoutGuide.widthAnchor],
+
+        [title.topAnchor constraintEqualToAnchor:contentView.topAnchor constant:20],
+        [title.centerXAnchor constraintEqualToAnchor:contentView.centerXAnchor],
+        [backButton.centerYAnchor constraintEqualToAnchor:title.centerYAnchor],
+        [backButton.leadingAnchor constraintEqualToAnchor:contentView.leadingAnchor constant:20],
+
+        [section1Title.topAnchor constraintEqualToAnchor:title.bottomAnchor constant:22],
+        [section1Title.leadingAnchor constraintEqualToAnchor:contentView.leadingAnchor constant:24],
+        [value.centerYAnchor constraintEqualToAnchor:section1Title.centerYAnchor],
+        [value.trailingAnchor constraintEqualToAnchor:contentView.trailingAnchor constant:-24],
+        [hint.topAnchor constraintEqualToAnchor:section1Title.bottomAnchor constant:6],
+        [hint.leadingAnchor constraintEqualToAnchor:contentView.leadingAnchor constant:24],
+        [hint.trailingAnchor constraintEqualToAnchor:contentView.trailingAnchor constant:-24],
+        [slider.topAnchor constraintEqualToAnchor:hint.bottomAnchor constant:12],
+        [slider.leadingAnchor constraintEqualToAnchor:contentView.leadingAnchor constant:24],
+        [slider.trailingAnchor constraintEqualToAnchor:contentView.trailingAnchor constant:-24],
+
+        [divider.topAnchor constraintEqualToAnchor:slider.bottomAnchor constant:18],
+        [divider.leadingAnchor constraintEqualToAnchor:contentView.leadingAnchor constant:24],
+        [divider.trailingAnchor constraintEqualToAnchor:contentView.trailingAnchor constant:-24],
+        [divider.heightAnchor constraintEqualToConstant:1],
+
+        [section2Title.topAnchor constraintEqualToAnchor:divider.bottomAnchor constant:18],
+        [section2Title.leadingAnchor constraintEqualToAnchor:contentView.leadingAnchor constant:24],
+        [subValue.centerYAnchor constraintEqualToAnchor:section2Title.centerYAnchor],
+        [subValue.trailingAnchor constraintEqualToAnchor:contentView.trailingAnchor constant:-24],
+        [subHint.topAnchor constraintEqualToAnchor:section2Title.bottomAnchor constant:6],
+        [subHint.leadingAnchor constraintEqualToAnchor:contentView.leadingAnchor constant:24],
+        [subHint.trailingAnchor constraintEqualToAnchor:contentView.trailingAnchor constant:-24],
+        [subSlider.topAnchor constraintEqualToAnchor:subHint.bottomAnchor constant:12],
+        [subSlider.leadingAnchor constraintEqualToAnchor:contentView.leadingAnchor constant:24],
+        [subSlider.trailingAnchor constraintEqualToAnchor:contentView.trailingAnchor constant:-24],
+
+        [save.topAnchor constraintEqualToAnchor:subSlider.bottomAnchor constant:24],
+        [save.leadingAnchor constraintEqualToAnchor:contentView.leadingAnchor constant:24],
+        [save.trailingAnchor constraintEqualToAnchor:contentView.trailingAnchor constant:-24],
+        [save.heightAnchor constraintEqualToConstant:44],
+        [save.bottomAnchor constraintEqualToAnchor:contentView.bottomAnchor constant:-24],
     ]];
     [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(onAccountSwitched) name:@"AntForestAccountSwitched" object:nil];
     [self onAccountSwitched];
@@ -1479,11 +1575,14 @@ static void installEarnEnergyCollector(id controller) {
 }
 - (void)dealloc { [[NSNotificationCenter defaultCenter] removeObserver:self]; }
 - (void)updateValueLabel {
-    self.valueLabel.text = [NSString stringWithFormat:@"%d 秒 / 任务", (int)lroundf(self.slider.value)];
+    self.valueLabel.text = [NSString stringWithFormat:@"%d 秒 / 大任务", (int)lroundf(self.slider.value)];
+    self.subTaskValueLabel.text = [NSString stringWithFormat:@"%d 秒 / 子任务", (int)lroundf(self.subTaskSlider.value)];
 }
 - (void)onAccountSwitched {
     NSInteger currentSec = MAX(3, MIN(60, (NSInteger)lround(AntForestManager.sharedInstance.taskIntervalSeconds ?: 8)));
+    NSInteger currentSubSec = MAX(3, MIN(20, (NSInteger)lround(AntForestManager.sharedInstance.subTaskIntervalSeconds ?: 3)));
     self.slider.value = (float)currentSec;
+    self.subTaskSlider.value = (float)currentSubSec;
     [self updateValueLabel];
 }
 @end
@@ -2540,13 +2639,46 @@ static void portLayoutTableHeaderTip(UITableView *tableView) {
 
 @implementation AntForestStepSimulatorPanel
 
+- (NSDateFormatter *)startTimeFormatter {
+    NSDateFormatter *formatter = [[NSDateFormatter alloc] init];
+    formatter.dateFormat = @"HH:mm";
+    formatter.locale = [NSLocale localeWithLocaleIdentifier:@"en_US_POSIX"];
+    formatter.timeZone = NSTimeZone.localTimeZone;
+    return formatter;
+}
+
+- (NSDate *)dateForStartTimeString:(NSString *)timeString {
+    NSString *normalized = [AFStepSimulator normalizedStartTime:timeString];
+    NSDateFormatter *formatter = [self startTimeFormatter];
+    return [formatter dateFromString:normalized] ?: [formatter dateFromString:@"00:00"] ?: NSDate.date;
+}
+
+- (NSString *)selectedStartTimeString {
+    if (!self.startTimePicker) return AFStepSimulator.shared.startTime ?: @"00:00";
+    return [AFStepSimulator normalizedStartTime:[[self startTimeFormatter] stringFromDate:self.startTimePicker.date]];
+}
+
 - (void)viewDidLoad {
     [super viewDidLoad];
     self.title = @"步数模拟设置";
     self.view.backgroundColor = UIColor.systemGroupedBackgroundColor;
     AFStepSimulator *simulator = AFStepSimulator.shared;
     [simulator installAvailableHooks];
-    
+
+    UIScrollView *scrollView = [[UIScrollView alloc] init];
+    scrollView.alwaysBounceVertical = YES;
+    scrollView.keyboardDismissMode = UIScrollViewKeyboardDismissModeOnDrag;
+    scrollView.translatesAutoresizingMaskIntoConstraints = NO;
+    [self.view addSubview:scrollView];
+
+    UITapGestureRecognizer *dismissTap = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(dismissKeyboard)];
+    dismissTap.cancelsTouchesInView = NO;
+    [scrollView addGestureRecognizer:dismissTap];
+
+    UIView *contentView = [[UIView alloc] init];
+    contentView.translatesAutoresizingMaskIntoConstraints = NO;
+    [scrollView addSubview:contentView];
+
     UIView *card = [[UIView alloc] init]; card.backgroundColor = UIColor.systemBackgroundColor; card.layer.cornerRadius = 16; card.translatesAutoresizingMaskIntoConstraints = NO;
     UILabel *enabledTitle = [[UILabel alloc] init]; enabledTitle.text = @"启用步数模拟"; enabledTitle.font = [UIFont systemFontOfSize:16 weight:UIFontWeightSemibold]; enabledTitle.translatesAutoresizingMaskIntoConstraints = NO;
     UILabel *enabledDetail = [[UILabel alloc] init]; enabledDetail.font = [UIFont systemFontOfSize:12]; enabledDetail.textColor = UIColor.secondaryLabelColor; enabledDetail.numberOfLines = 2; enabledDetail.lineBreakMode = NSLineBreakByWordWrapping; enabledDetail.translatesAutoresizingMaskIntoConstraints = NO;
@@ -2559,7 +2691,7 @@ static void portLayoutTableHeaderTip(UITableView *tableView) {
     [self.enabledSwitch setContentHuggingPriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
     [self.enabledSwitch setContentCompressionResistancePriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
     [self.enabledSwitch addTarget:self action:@selector(toggleEnabled:) forControlEvents:UIControlEventValueChanged];
-    
+
     UIView *rangeCard = [[UIView alloc] init]; rangeCard.backgroundColor = UIColor.systemBackgroundColor; rangeCard.layer.cornerRadius = 16; rangeCard.translatesAutoresizingMaskIntoConstraints = NO;
     UILabel *rangeTitle = [[UILabel alloc] init]; rangeTitle.text = @"步数范围"; rangeTitle.font = [UIFont systemFontOfSize:16 weight:UIFontWeightSemibold]; rangeTitle.translatesAutoresizingMaskIntoConstraints = NO;
     self.minField = [self numberFieldWithText:[NSString stringWithFormat:@"%ld", (long)simulator.minStep] placeholder:@"最小值"];
@@ -2567,20 +2699,74 @@ static void portLayoutTableHeaderTip(UITableView *tableView) {
     UILabel *separator = [[UILabel alloc] init]; separator.text = @"至"; separator.textColor = UIColor.secondaryLabelColor; separator.font = [UIFont systemFontOfSize:14]; separator.translatesAutoresizingMaskIntoConstraints = NO;
     UIStackView *range = [[UIStackView alloc] initWithArrangedSubviews:@[self.minField, separator, self.maxField]]; range.axis = UILayoutConstraintAxisHorizontal; range.spacing = 10; range.alignment = UIStackViewAlignmentCenter; range.translatesAutoresizingMaskIntoConstraints = NO;
     [self.minField.widthAnchor constraintEqualToConstant:112].active = YES; [self.maxField.widthAnchor constraintEqualToConstant:112].active = YES;
-    
+
     UIView *rangeDiv = [[UIView alloc] init]; rangeDiv.backgroundColor = UIColor.systemGray5Color; rangeDiv.translatesAutoresizingMaskIntoConstraints = NO;
-    
+
+    UILabel *startTimeTitle = [[UILabel alloc] init]; startTimeTitle.text = @"开始生效时间"; startTimeTitle.font = [UIFont systemFontOfSize:16 weight:UIFontWeightSemibold]; startTimeTitle.translatesAutoresizingMaskIntoConstraints = NO;
+    [startTimeTitle setContentCompressionResistancePriority:UILayoutPriorityDefaultLow forAxis:UILayoutConstraintAxisHorizontal];
+
+    self.startTimePicker = [[UIDatePicker alloc] init];
+    self.startTimePicker.datePickerMode = UIDatePickerModeTime;
+    self.startTimePicker.locale = [NSLocale localeWithLocaleIdentifier:@"zh_CN"];
+    self.startTimePicker.timeZone = NSTimeZone.localTimeZone;
+    if (@available(iOS 13.4, *)) {
+        self.startTimePicker.preferredDatePickerStyle = UIDatePickerStyleCompact;
+    }
+    self.startTimePicker.date = [self dateForStartTimeString:simulator.startTime];
+    self.startTimePicker.translatesAutoresizingMaskIntoConstraints = NO;
+    [self.startTimePicker setContentHuggingPriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
+    [self.startTimePicker setContentCompressionResistancePriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
+    [self.startTimePicker addTarget:self action:@selector(startTimePickerChanged:) forControlEvents:UIControlEventValueChanged];
+
+    NSArray<NSDictionary *> *presets = @[
+        @{@"title": @"不限", @"time": @"00:00"},
+        @{@"title": @"10:00", @"time": @"10:00"},
+        @{@"title": @"18:00", @"time": @"18:00"},
+        @{@"title": @"20:00", @"time": @"20:00"},
+    ];
+    NSMutableArray<UIButton *> *presetButtons = [NSMutableArray arrayWithCapacity:presets.count];
+    for (NSUInteger i = 0; i < presets.count; i++) {
+        UIButton *btn = [UIButton buttonWithType:UIButtonTypeSystem];
+        [btn setTitle:presets[i][@"title"] forState:UIControlStateNormal];
+        btn.titleLabel.font = [UIFont monospacedDigitSystemFontOfSize:13 weight:UIFontWeightMedium];
+        btn.layer.cornerRadius = 8;
+        btn.layer.borderWidth = 1;
+        btn.tag = (NSInteger)i;
+        btn.accessibilityIdentifier = presets[i][@"time"];
+        [btn addTarget:self action:@selector(applyStartTimePreset:) forControlEvents:UIControlEventTouchUpInside];
+        btn.translatesAutoresizingMaskIntoConstraints = NO;
+        [btn.heightAnchor constraintEqualToConstant:30].active = YES;
+        [presetButtons addObject:btn];
+    }
+    self.startTimePresetButtons = presetButtons;
+    UIStackView *presetStack = [[UIStackView alloc] initWithArrangedSubviews:presetButtons];
+    presetStack.axis = UILayoutConstraintAxisHorizontal;
+    presetStack.distribution = UIStackViewDistributionFillEqually;
+    presetStack.spacing = 8;
+    presetStack.translatesAutoresizingMaskIntoConstraints = NO;
+
+    UILabel *startTimeHint = [[UILabel alloc] init];
+    startTimeHint.text = @"每日到达该时刻后步数模拟才生效；未到时间前无论开关与否均返回真实步数。";
+    startTimeHint.font = [UIFont systemFontOfSize:12];
+    startTimeHint.textColor = UIColor.secondaryLabelColor;
+    startTimeHint.numberOfLines = 0;
+    startTimeHint.translatesAutoresizingMaskIntoConstraints = NO;
+    [startTimeHint setContentCompressionResistancePriority:UILayoutPriorityDefaultLow forAxis:UILayoutConstraintAxisHorizontal];
+
+    UIView *startTimeDiv = [[UIView alloc] init]; startTimeDiv.backgroundColor = UIColor.systemGray5Color; startTimeDiv.translatesAutoresizingMaskIntoConstraints = NO;
+
     UILabel *modeTitle = [[UILabel alloc] init]; modeTitle.text = @"生成方式"; modeTitle.font = [UIFont systemFontOfSize:16 weight:UIFontWeightSemibold]; modeTitle.translatesAutoresizingMaskIntoConstraints = NO;
-    self.modeControl = [[UISegmentedControl alloc] initWithItems:@[@"日稳定", @"每次随机"]]; self.modeControl.selectedSegmentIndex = simulator.mode; self.modeControl.translatesAutoresizingMaskIntoConstraints = NO;
-    UILabel *hint = [[UILabel alloc] init]; hint.text = @"日稳定：同一天读数一致；每次随机：每次读取实时变动。"; hint.font = [UIFont systemFontOfSize:12]; hint.textColor = UIColor.secondaryLabelColor; hint.numberOfLines = 0; hint.translatesAutoresizingMaskIntoConstraints = NO;
+    self.modeControl = [[UISegmentedControl alloc] initWithItems:@[@"日稳定", @"当日随机"]]; self.modeControl.selectedSegmentIndex = simulator.mode; self.modeControl.translatesAutoresizingMaskIntoConstraints = NO;
+    UILabel *hint = [[UILabel alloc] init]; hint.text = @"日稳定：按日期固定生成；当日随机：当日首次生效时在区间内随机生成。两种方式首次刷步后当日均固定不变，次日自动重置。"; hint.font = [UIFont systemFontOfSize:12]; hint.textColor = UIColor.secondaryLabelColor; hint.numberOfLines = 0; hint.translatesAutoresizingMaskIntoConstraints = NO;
     [hint setContentCompressionResistancePriority:UILayoutPriorityDefaultLow forAxis:UILayoutConstraintAxisHorizontal];
-    
+
     UIView *modeDiv = [[UIView alloc] init]; modeDiv.backgroundColor = UIColor.systemGray5Color; modeDiv.translatesAutoresizingMaskIntoConstraints = NO;
-    
+
     self.statusLabel = [[UILabel alloc] init]; self.statusLabel.font = [UIFont systemFontOfSize:12]; self.statusLabel.textColor = UIColor.secondaryLabelColor; self.statusLabel.numberOfLines = 0; self.statusLabel.translatesAutoresizingMaskIntoConstraints = NO;
     [self.statusLabel setContentCompressionResistancePriority:UILayoutPriorityDefaultLow forAxis:UILayoutConstraintAxisHorizontal];
+    [self updateStartTimePresetHighlights];
     [self refreshStatus];
-    
+
     UIButton *save = [UIButton buttonWithType:UIButtonTypeSystem];
     [save setTitle:@"保存设置" forState:UIControlStateNormal];
     save.titleLabel.font = [UIFont systemFontOfSize:16 weight:UIFontWeightSemibold];
@@ -2590,38 +2776,60 @@ static void portLayoutTableHeaderTip(UITableView *tableView) {
     save.layer.masksToBounds = YES;
     [save addTarget:self action:@selector(save) forControlEvents:UIControlEventTouchUpInside];
     save.translatesAutoresizingMaskIntoConstraints = NO;
-    
-    [self.view addSubview:card]; [self.view addSubview:rangeCard]; [card addSubview:enabledTitle]; [card addSubview:enabledDetail]; [card addSubview:self.enabledSwitch];
+
+    [contentView addSubview:card]; [contentView addSubview:rangeCard]; [card addSubview:enabledTitle]; [card addSubview:enabledDetail]; [card addSubview:self.enabledSwitch];
     [rangeCard addSubview:rangeTitle]; [rangeCard addSubview:range];
     [rangeCard addSubview:rangeDiv];
+    [rangeCard addSubview:startTimeTitle]; [rangeCard addSubview:self.startTimePicker]; [rangeCard addSubview:presetStack]; [rangeCard addSubview:startTimeHint];
+    [rangeCard addSubview:startTimeDiv];
     [rangeCard addSubview:modeTitle]; [rangeCard addSubview:self.modeControl]; [rangeCard addSubview:hint];
     [rangeCard addSubview:modeDiv];
-    [rangeCard addSubview:self.statusLabel]; [self.view addSubview:save];
-    
+    [rangeCard addSubview:self.statusLabel]; [contentView addSubview:save];
+
     [NSLayoutConstraint activateConstraints:@[
-        [card.topAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.topAnchor constant:16], [card.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor constant:16], [card.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor constant:-16], [card.heightAnchor constraintGreaterThanOrEqualToConstant:70],
+        [scrollView.topAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.topAnchor],
+        [scrollView.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor],
+        [scrollView.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor],
+        [scrollView.bottomAnchor constraintEqualToAnchor:self.view.bottomAnchor],
+
+        [contentView.topAnchor constraintEqualToAnchor:scrollView.contentLayoutGuide.topAnchor],
+        [contentView.leadingAnchor constraintEqualToAnchor:scrollView.contentLayoutGuide.leadingAnchor],
+        [contentView.trailingAnchor constraintEqualToAnchor:scrollView.contentLayoutGuide.trailingAnchor],
+        [contentView.bottomAnchor constraintEqualToAnchor:scrollView.contentLayoutGuide.bottomAnchor],
+        [contentView.widthAnchor constraintEqualToAnchor:scrollView.frameLayoutGuide.widthAnchor],
+
+        [card.topAnchor constraintEqualToAnchor:contentView.topAnchor constant:16], [card.leadingAnchor constraintEqualToAnchor:contentView.leadingAnchor constant:16], [card.trailingAnchor constraintEqualToAnchor:contentView.trailingAnchor constant:-16], [card.heightAnchor constraintGreaterThanOrEqualToConstant:70],
         [self.enabledSwitch.centerYAnchor constraintEqualToAnchor:card.centerYAnchor], [self.enabledSwitch.trailingAnchor constraintEqualToAnchor:card.trailingAnchor constant:-16],
         [enabledTitle.topAnchor constraintEqualToAnchor:card.topAnchor constant:14], [enabledTitle.leadingAnchor constraintEqualToAnchor:card.leadingAnchor constant:16], [enabledTitle.trailingAnchor constraintEqualToAnchor:self.enabledSwitch.leadingAnchor constant:-12],
         [enabledDetail.topAnchor constraintEqualToAnchor:enabledTitle.bottomAnchor constant:4], [enabledDetail.leadingAnchor constraintEqualToAnchor:enabledTitle.leadingAnchor], [enabledDetail.trailingAnchor constraintEqualToAnchor:self.enabledSwitch.leadingAnchor constant:-12], [enabledDetail.bottomAnchor constraintEqualToAnchor:card.bottomAnchor constant:-14],
-        
-        [rangeCard.topAnchor constraintEqualToAnchor:card.bottomAnchor constant:12], [rangeCard.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor constant:16], [rangeCard.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor constant:-16],
+
+        [rangeCard.topAnchor constraintEqualToAnchor:card.bottomAnchor constant:12], [rangeCard.leadingAnchor constraintEqualToAnchor:contentView.leadingAnchor constant:16], [rangeCard.trailingAnchor constraintEqualToAnchor:contentView.trailingAnchor constant:-16],
         [rangeTitle.topAnchor constraintEqualToAnchor:rangeCard.topAnchor constant:14], [rangeTitle.leadingAnchor constraintEqualToAnchor:rangeCard.leadingAnchor constant:16], [range.topAnchor constraintEqualToAnchor:rangeTitle.bottomAnchor constant:10], [range.leadingAnchor constraintEqualToAnchor:rangeCard.leadingAnchor constant:16],
-        
+
         [rangeDiv.topAnchor constraintEqualToAnchor:range.bottomAnchor constant:14], [rangeDiv.leadingAnchor constraintEqualToAnchor:rangeCard.leadingAnchor constant:16], [rangeDiv.trailingAnchor constraintEqualToAnchor:rangeCard.trailingAnchor constant:-16], [rangeDiv.heightAnchor constraintEqualToConstant:1],
-        
-        [modeTitle.topAnchor constraintEqualToAnchor:rangeDiv.bottomAnchor constant:14], [modeTitle.leadingAnchor constraintEqualToAnchor:rangeCard.leadingAnchor constant:16],
+
+        [startTimeTitle.topAnchor constraintEqualToAnchor:rangeDiv.bottomAnchor constant:14], [startTimeTitle.leadingAnchor constraintEqualToAnchor:rangeCard.leadingAnchor constant:16], [startTimeTitle.trailingAnchor constraintLessThanOrEqualToAnchor:self.startTimePicker.leadingAnchor constant:-12],
+        [self.startTimePicker.centerYAnchor constraintEqualToAnchor:startTimeTitle.centerYAnchor], [self.startTimePicker.trailingAnchor constraintEqualToAnchor:rangeCard.trailingAnchor constant:-16],
+        [presetStack.topAnchor constraintEqualToAnchor:startTimeTitle.bottomAnchor constant:12], [presetStack.leadingAnchor constraintEqualToAnchor:rangeCard.leadingAnchor constant:16], [presetStack.trailingAnchor constraintEqualToAnchor:rangeCard.trailingAnchor constant:-16],
+        [startTimeHint.topAnchor constraintEqualToAnchor:presetStack.bottomAnchor constant:8], [startTimeHint.leadingAnchor constraintEqualToAnchor:rangeCard.leadingAnchor constant:16], [startTimeHint.trailingAnchor constraintEqualToAnchor:rangeCard.trailingAnchor constant:-16],
+
+        [startTimeDiv.topAnchor constraintEqualToAnchor:startTimeHint.bottomAnchor constant:12], [startTimeDiv.leadingAnchor constraintEqualToAnchor:rangeCard.leadingAnchor constant:16], [startTimeDiv.trailingAnchor constraintEqualToAnchor:rangeCard.trailingAnchor constant:-16], [startTimeDiv.heightAnchor constraintEqualToConstant:1],
+
+        [modeTitle.topAnchor constraintEqualToAnchor:startTimeDiv.bottomAnchor constant:14], [modeTitle.leadingAnchor constraintEqualToAnchor:rangeCard.leadingAnchor constant:16],
         [self.modeControl.topAnchor constraintEqualToAnchor:modeTitle.bottomAnchor constant:10], [self.modeControl.leadingAnchor constraintEqualToAnchor:rangeCard.leadingAnchor constant:16], [self.modeControl.trailingAnchor constraintEqualToAnchor:rangeCard.trailingAnchor constant:-16],
         [hint.topAnchor constraintEqualToAnchor:self.modeControl.bottomAnchor constant:8], [hint.leadingAnchor constraintEqualToAnchor:rangeCard.leadingAnchor constant:16], [hint.trailingAnchor constraintEqualToAnchor:rangeCard.trailingAnchor constant:-16],
-        
+
         [modeDiv.topAnchor constraintEqualToAnchor:hint.bottomAnchor constant:12], [modeDiv.leadingAnchor constraintEqualToAnchor:rangeCard.leadingAnchor constant:16], [modeDiv.trailingAnchor constraintEqualToAnchor:rangeCard.trailingAnchor constant:-16], [modeDiv.heightAnchor constraintEqualToConstant:1],
-        
+
         [self.statusLabel.topAnchor constraintEqualToAnchor:modeDiv.bottomAnchor constant:10], [self.statusLabel.leadingAnchor constraintEqualToAnchor:rangeCard.leadingAnchor constant:16], [self.statusLabel.trailingAnchor constraintEqualToAnchor:rangeCard.trailingAnchor constant:-16], [self.statusLabel.bottomAnchor constraintEqualToAnchor:rangeCard.bottomAnchor constant:-14],
-        
-        [save.topAnchor constraintEqualToAnchor:rangeCard.bottomAnchor constant:24], [save.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor constant:20], [save.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor constant:-20], [save.heightAnchor constraintEqualToConstant:48],
+
+        [save.topAnchor constraintEqualToAnchor:rangeCard.bottomAnchor constant:24], [save.leadingAnchor constraintEqualToAnchor:contentView.leadingAnchor constant:20], [save.trailingAnchor constraintEqualToAnchor:contentView.trailingAnchor constant:-20], [save.heightAnchor constraintEqualToConstant:48], [save.bottomAnchor constraintEqualToAnchor:contentView.bottomAnchor constant:-28],
     ]];
     [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(onAccountSwitched) name:@"AntForestAccountSwitched" object:nil];
     [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(refreshStatus) name:@"AntForestGlobalStateChanged" object:nil];
 }
+
+- (void)dismissKeyboard { [self.view endEditing:YES]; }
 
 - (void)viewWillAppear:(BOOL)animated {
     [super viewWillAppear:animated];
@@ -2634,8 +2842,32 @@ static void portLayoutTableHeaderTip(UITableView *tableView) {
     self.enabledSwitch.on = simulator.enabled;
     self.minField.text = [NSString stringWithFormat:@"%ld", (long)simulator.minStep];
     self.maxField.text = [NSString stringWithFormat:@"%ld", (long)simulator.maxStep];
+    self.startTimePicker.date = [self dateForStartTimeString:simulator.startTime];
     self.modeControl.selectedSegmentIndex = simulator.mode;
+    [self updateStartTimePresetHighlights];
     [self refreshStatus];
+}
+
+- (void)startTimePickerChanged:(UIDatePicker *)sender {
+    (void)sender;
+    [self updateStartTimePresetHighlights];
+}
+
+- (void)applyStartTimePreset:(UIButton *)sender {
+    NSString *presetTime = sender.accessibilityIdentifier ?: @"00:00";
+    self.startTimePicker.date = [self dateForStartTimeString:presetTime];
+    [self updateStartTimePresetHighlights];
+}
+
+- (void)updateStartTimePresetHighlights {
+    NSString *selected = [self selectedStartTimeString];
+    UIColor *activeBg = [UIColor colorWithRed:0.07 green:0.31 blue:0.18 alpha:1.0];
+    for (UIButton *btn in self.startTimePresetButtons) {
+        BOOL matched = [btn.accessibilityIdentifier isEqualToString:selected];
+        btn.backgroundColor = matched ? activeBg : UIColor.secondarySystemBackgroundColor;
+        [btn setTitleColor:(matched ? UIColor.whiteColor : UIColor.labelColor) forState:UIControlStateNormal];
+        btn.layer.borderColor = (matched ? activeBg : UIColor.separatorColor).CGColor;
+    }
 }
 
 - (UITextField *)numberFieldWithText:(NSString *)text placeholder:(NSString *)placeholder {
@@ -2645,28 +2877,43 @@ static void portLayoutTableHeaderTip(UITableView *tableView) {
 - (void)refreshStatus {
     AFStepSimulator *simulator = AFStepSimulator.shared;
     BOOL globalOn = AntForestManager.sharedInstance.enableGlobalAutomation;
+    NSString *startTime = simulator.startTime ?: @"00:00";
+    BOOL hasStartGate = ![startTime isEqualToString:@"00:00"];
+    NSString *startDesc = hasStartGate ? [NSString stringWithFormat:@"%@ 起生效", startTime] : @"全天生效";
+    NSInteger todayLast = simulator.todayLastSimulatedStep;
+    NSString *lastDesc = todayLast > 0 ? [NSString stringWithFormat:@"，今日已锁定 %ld 步", (long)todayLast] : @"";
+
     if (!globalOn) {
         self.enabledDetailLabel.text = simulator.enabled
             ? @"总开关已关，当前恢复真实步数"
             : @"随总开关生效，关闭即恢复真实步数";
         self.enabledDetailLabel.textColor = simulator.enabled ? UIColor.systemOrangeColor : UIColor.secondaryLabelColor;
-        self.statusLabel.text = [NSString stringWithFormat:@"当前状态：已关闭（总开关关闭，步数模拟全局关闭）\nHook 状态：%@", simulator.hookStatusText];
-    } else {
+        self.statusLabel.text = [NSString stringWithFormat:@"当前状态：已关闭（总开关关闭，步数模拟全局关闭）\n开始时间：%@\nHook 状态：%@", startDesc, simulator.hookStatusText];
+    } else if (!simulator.enabled) {
         self.enabledDetailLabel.text = @"随总开关生效，关闭即恢复真实步数";
         self.enabledDetailLabel.textColor = UIColor.secondaryLabelColor;
-        NSString *stateText = simulator.enabled
-            ? [NSString stringWithFormat:@"生效中（%ld ~ %ld 步）", (long)simulator.minStep, (long)simulator.maxStep]
-            : @"未开启（读取真实步数）";
+        self.statusLabel.text = [NSString stringWithFormat:@"当前状态：未开启（读取真实步数）\n开始时间：%@\nHook 状态：%@", startDesc, simulator.hookStatusText];
+    } else if (!simulator.startTimeReached) {
+        self.enabledDetailLabel.text = [NSString stringWithFormat:@"等待 %@ 生效，当前读取真实步数", startTime];
+        self.enabledDetailLabel.textColor = UIColor.systemOrangeColor;
+        self.statusLabel.text = [NSString stringWithFormat:@"当前状态：等待中（未到开始时间 %@，当前读取真实步数）\n步数范围：%ld ~ %ld 步\nHook 状态：%@", startTime, (long)simulator.minStep, (long)simulator.maxStep, simulator.hookStatusText];
+    } else {
+        self.enabledDetailLabel.text = hasStartGate
+            ? [NSString stringWithFormat:@"每日 %@ 起生效，关闭即恢复真实步数", startTime]
+            : @"随总开关生效，关闭即恢复真实步数";
+        self.enabledDetailLabel.textColor = UIColor.secondaryLabelColor;
+        NSString *stateText = [NSString stringWithFormat:@"生效中（%ld ~ %ld 步，%@%@）", (long)simulator.minStep, (long)simulator.maxStep, startDesc, lastDesc];
         self.statusLabel.text = [NSString stringWithFormat:@"当前状态：%@\nHook 状态：%@", stateText, simulator.hookStatusText];
     }
 }
 - (void)close { [self.navigationController popViewControllerAnimated:YES]; }
 - (void)toggleEnabled:(UISwitch *)sender {
     AFStepSimulator *simulator = AFStepSimulator.shared;
-    [simulator updateEnabled:sender.on minStep:simulator.minStep maxStep:simulator.maxStep mode:simulator.mode];
+    [simulator updateEnabled:sender.on minStep:simulator.minStep maxStep:simulator.maxStep mode:simulator.mode startTime:[self selectedStartTimeString]];
     [self refreshStatus];
 }
 - (void)save {
+    [self dismissKeyboard];
     NSInteger minStep = self.minField.text.integerValue;
     NSInteger maxStep = self.maxField.text.integerValue;
     if (minStep < 1 || maxStep < minStep || maxStep > 1000000) {
@@ -2675,14 +2922,22 @@ static void portLayoutTableHeaderTip(UITableView *tableView) {
         [self presentViewController:alert animated:YES completion:nil];
         return;
     }
+    NSString *startTime = [self selectedStartTimeString];
     AFStepSimulator *simulator = AFStepSimulator.shared;
-    [simulator updateEnabled:simulator.enabled minStep:minStep maxStep:maxStep mode:(AFStepSimulatorMode)self.modeControl.selectedSegmentIndex];
+    [simulator updateEnabled:simulator.enabled minStep:minStep maxStep:maxStep mode:(AFStepSimulatorMode)self.modeControl.selectedSegmentIndex startTime:startTime];
     [self refreshStatus];
-    NSString *okMsg = simulator.effectivelyEnabled
-        ? @"步数模拟配置已生效"
-        : (simulator.enabled
-            ? @"步数模拟配置已保存；当前自动化总开关已关闭，开启总开关后生效"
-            : @"步数模拟配置已保存（当前未启用）");
+    NSString *okMsg = nil;
+    if (simulator.effectivelyEnabled) {
+        okMsg = [startTime isEqualToString:@"00:00"]
+            ? @"步数模拟配置已生效"
+            : [NSString stringWithFormat:@"步数模拟配置已生效（每日 %@ 起生效）", startTime];
+    } else if (simulator.switchEffectivelyEnabled && !simulator.startTimeReached) {
+        okMsg = [NSString stringWithFormat:@"步数模拟配置已保存；当前未到开始时间 %@，到达后自动生效（此前读取真实步数）", startTime];
+    } else if (simulator.enabled) {
+        okMsg = @"步数模拟配置已保存；当前自动化总开关已关闭，开启总开关后生效";
+    } else {
+        okMsg = @"步数模拟配置已保存（当前未启用）";
+    }
     UIAlertController *okAlert = [UIAlertController alertControllerWithTitle:@"保存成功" message:okMsg preferredStyle:UIAlertControllerStyleAlert];
     [okAlert addAction:[UIAlertAction actionWithTitle:@"好的" style:UIAlertActionStyleDefault handler:nil]];
     [self presentViewController:okAlert animated:YES completion:nil];
@@ -2723,7 +2978,7 @@ static void portLayoutTableHeaderTip(UITableView *tableView) {
     badgeIcon.translatesAutoresizingMaskIntoConstraints = NO;
 
     UILabel *verTitle = [[UILabel alloc] init];
-    verTitle.text = @"AntForestPort v3.3.5";
+    verTitle.text = @"AntForestPort v3.3.6";
     verTitle.font = [UIFont systemFontOfSize:18 weight:UIFontWeightBold];
     verTitle.textColor = [UIColor colorWithRed:0.07 green:0.31 blue:0.18 alpha:1.0];
     verTitle.translatesAutoresizingMaskIntoConstraints = NO;
@@ -2753,6 +3008,15 @@ static void portLayoutTableHeaderTip(UITableView *tableView) {
     [stack addArrangedSubview:headerCard];
 
     NSArray<NSDictionary *> *sections = @[
+        @{
+            @"title": @"步数模拟定时生效与子任务间隔控制",
+            @"icon": @"figure.walk.circle.fill",
+            @"items": @[
+                @"【步数模拟开始时间控制】支持在步数模拟面板自定义每日开始生效时间（内置「不限」「10:00」「18:00」「20:00」快捷选项及 24 小时时间选择器）；在开始时间之前，无论开关开启与否均不生效，直接返回支付宝真实步数。",
+                @"【首次刷步后当日固定不变】按账号按自然日持久化锁定今日首次生成的模拟步数，当日后续读取（含重启支付宝）均固定返回同一数值，不再随读取次数变动或回落，次日自然日切换后自动重置。",
+                @"【子任务执行间隔（3～20 秒 + 随机抖动）】主面板间隔设置新增大任务内部小任务间隔调节，统一控制森林寻宝、绿洲乐园、AI摸鱼、蚂蚁庄园、芭芭农场、金豆夺宝、神奇海洋与保护地等小任务节奏（附带 +0～0.8s 随机抖动并自动适配外层超时）。"
+            ]
+        },
         @{
             @"title": @"多账号切号全量同步与好友列表刷新修复",
             @"icon": @"person.2.circle.fill",
@@ -3195,14 +3459,19 @@ static void portLayoutTableHeaderTip(UITableView *tableView) {
     if (!detailLabel) return;
     BOOL globalOn = AntForestManager.sharedInstance.enableGlobalAutomation;
     AFStepSimulator *sim = AFStepSimulator.shared;
+    NSString *startTime = sim.startTime ?: @"00:00";
+    BOOL hasStartGate = ![startTime isEqualToString:@"00:00"];
+    NSString *timeSuffix = hasStartGate ? [NSString stringWithFormat:@"，%@ 起", startTime] : @"";
     if (!globalOn) {
         detailLabel.text = sim.enabled
-            ? [NSString stringWithFormat:@"总开关已关（步数模拟全局关闭）；已配 %ld~%ld 步，开总开关后生效", (long)sim.minStep, (long)sim.maxStep]
-            : @"受自动化总开关统一控制；配置支付宝可见步数范围与随机方式";
+            ? [NSString stringWithFormat:@"总开关已关（步数模拟全局关闭）；已配 %ld~%ld 步%@，开总开关后生效", (long)sim.minStep, (long)sim.maxStep, timeSuffix]
+            : @"受自动化总开关统一控制；配置开始时间、步数区间与生成方式";
+    } else if (!sim.enabled) {
+        detailLabel.text = @"已关闭；开启后受自动化总开关统一控制";
+    } else if (!sim.startTimeReached) {
+        detailLabel.text = [NSString stringWithFormat:@"等待 %@ 生效（%ld~%ld 步）；未到时间读取真实步数", startTime, (long)sim.minStep, (long)sim.maxStep];
     } else {
-        detailLabel.text = sim.enabled
-            ? [NSString stringWithFormat:@"已开启（%ld~%ld 步）；受自动化总开关统一控制", (long)sim.minStep, (long)sim.maxStep]
-            : @"已关闭；开启后受自动化总开关统一控制";
+        detailLabel.text = [NSString stringWithFormat:@"已开启（%ld~%ld 步%@）；首次刷步后当日固定", (long)sim.minStep, (long)sim.maxStep, timeSuffix];
     }
 }
 - (void)updateRewardButtonDetail {
@@ -3410,10 +3679,12 @@ static void portLayoutTableHeaderTip(UITableView *tableView) {
     taskIntervalBtn.layer.borderWidth = 1;
     taskIntervalBtn.layer.borderColor = [UIColor colorWithRed:0.76 green:0.87 blue:0.79 alpha:1.0].CGColor;
     taskIntervalBtn.layer.cornerRadius = 9;
-    taskIntervalBtn.titleLabel.font = [UIFont monospacedDigitSystemFontOfSize:12 weight:UIFontWeightSemibold];
+    taskIntervalBtn.titleLabel.font = [UIFont monospacedDigitSystemFontOfSize:11.5 weight:UIFontWeightSemibold];
+    taskIntervalBtn.titleLabel.adjustsFontSizeToFitWidth = YES;
+    taskIntervalBtn.titleLabel.minimumScaleFactor = 0.78;
     [taskIntervalBtn setTitleColor:[UIColor colorWithRed:0.07 green:0.31 blue:0.18 alpha:1.0] forState:UIControlStateNormal];
     [taskIntervalBtn addTarget:self action:@selector(showTaskIntervalSettings) forControlEvents:UIControlEventTouchUpInside];
-    [taskIntervalBtn.widthAnchor constraintEqualToConstant:64].active = YES;
+    [taskIntervalBtn.widthAnchor constraintEqualToConstant:76].active = YES;
     [taskIntervalBtn.heightAnchor constraintEqualToConstant:30].active = YES;
     [taskIntervalBtn setContentHuggingPriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
     [taskIntervalBtn setContentCompressionResistancePriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
@@ -3564,9 +3835,9 @@ static void portLayoutTableHeaderTip(UITableView *tableView) {
     [self.view addSubview:grabber];
     UIButton *versionButton = [UIButton buttonWithType:UIButtonTypeSystem];
 #if ENABLE_RAIN_CANVAS_PROBE
-    [versionButton setTitle:@"当前版本：v3.3.5 能量雨画布探针版 · 更新日志 ›" forState:UIControlStateNormal];
+    [versionButton setTitle:@"当前版本：v3.3.6 能量雨画布探针版 · 更新日志 ›" forState:UIControlStateNormal];
 #else
-    [versionButton setTitle:@"当前版本：v3.3.5 正式版 · 更新日志 ›" forState:UIControlStateNormal];
+    [versionButton setTitle:@"当前版本：v3.3.6 正式版 · 更新日志 ›" forState:UIControlStateNormal];
 #endif
     versionButton.titleLabel.font = [UIFont systemFontOfSize:11 weight:UIFontWeightRegular];
     [versionButton setTitleColor:[UIColor systemGray2Color] forState:UIControlStateNormal];
@@ -3690,7 +3961,8 @@ static void portLayoutTableHeaderTip(UITableView *tableView) {
         [self.probeSwitch setOn:probeOn animated:YES];
     }
     NSInteger sec = MAX(3, MIN(60, (NSInteger)lround(manager.taskIntervalSeconds ?: 8)));
-    [self.taskIntervalButton setTitle:[NSString stringWithFormat:@"间隔 %lds", (long)sec] forState:UIControlStateNormal];
+    NSInteger subSec = MAX(3, MIN(20, (NSInteger)lround(manager.subTaskIntervalSeconds ?: 3)));
+    [self.taskIntervalButton setTitle:[NSString stringWithFormat:@"间隔 %lds/%lds", (long)sec, (long)subSec] forState:UIControlStateNormal];
 
     if (manager.enableGlobalAutomation) {
         if (manager.isSerialQueueRunning && manager.currentSerialTaskName.length) {
@@ -3749,7 +4021,7 @@ static void portLayoutTableHeaderTip(UITableView *tableView) {
 - (void)showTaskIntervalSettings {
     AntForestTaskIntervalPanel *settings = [[AntForestTaskIntervalPanel alloc] init];
     settings.modalPresentationStyle = UIModalPresentationPageSheet;
-    if (@available(iOS 15.0, *)) settings.sheetPresentationController.detents = @[UISheetPresentationControllerDetent.mediumDetent];
+    if (@available(iOS 15.0, *)) settings.sheetPresentationController.detents = @[UISheetPresentationControllerDetent.mediumDetent, UISheetPresentationControllerDetent.largeDetent];
     [self presentViewController:settings animated:YES completion:nil];
 }
 
@@ -4014,11 +4286,22 @@ static void portLayoutTableHeaderTip(UITableView *tableView) {
     }];
     NSArray *records = [logs filteredArrayUsingPredicate:predicate];
     NSString *rewardDesc = manager.enableAutoRewardTasks ? [NSString stringWithFormat:@"开（每日 %@）", manager.rewardTaskStartTime ?: @"07:00"] : @"关";
-    NSString *stepDesc = AFStepSimulator.shared.effectivelyEnabled
-        ? @"开"
-        : (AFStepSimulator.shared.enabled ? @"开（总开关关闭已暂停）" : @"关");
-    NSString *header = [NSString stringWithFormat:@"AntForestPort-Ocean 收取日志（v3.3.5）\n导出时间：%@\n当前账号：%@，自动化总开关=%@，任务排队间隔=%ld 秒，H5探针抓包=%@\n配置：自动收取=%@，收取自己=%@，收取好友浇水球=%@，收取节奏=%@，自动能量雨=%@，赚能量（打地鼠玩法）=%@，神奇海洋清理=%@，神奇海洋任务=%@，领奖励与森林寻宝=%@，AI摸鱼=%@，神奇物种任务=%@，芭芭农场做任务集肥料=%@，金豆夺宝=%@，蚂蚁庄园=%@，庄园雇佣小鸡=%@，新版保护地（大富翁）=%@，光盘与绿色打卡=%@，自动复活好友过期能量=%@，后台循环=%@，循环间隔=%ld 秒，定时收取=%@，打开蚂蚁森林自动浇水=%@，定时自动浇水=%@（%ld g，%lu 位好友），步数模拟=%@\n统计：今日=%ld g，累计=%ld g，日志条目=%lu\n\n",
-                      getCurrentDateTimeString(), [manager maskedActiveUserDisplay], manager.enableGlobalAutomation ? @"开" : @"关", (long)manager.taskIntervalSeconds, [manager isProbeActive] ? @"开" : @"关", manager.enableAutoCollect ? @"开" : @"关", manager.enableSelfCollect ? @"开" : @"关", manager.enableCollectWateringBubbles ? @"开" : @"关", (manager.collectSpeedMode == 2 ? @"极速" : (manager.collectSpeedMode == 1 ? @"均衡" : @"安全")), manager.enableAutoRain ? @"开" : @"关", manager.enableAutoEarn ? @"开" : @"关", manager.enableCleanOcean ? @"开" : @"关", manager.enableAutoOceanTasks ? @"开" : @"关", rewardDesc, manager.enableAutoAIFish ? @"开" : @"关", manager.enableAutoDodoTasks ? @"开" : @"关", manager.enableAutoFarmTasks ? @"开" : @"关", manager.enableAutoGoldenBean ? @"开" : @"关", manager.enableAutoManor ? @"开" : @"关", manager.enableManorHire ? @"开" : @"关", manager.enableAutoPatrolNew ? @"开" : @"关", manager.enableAutoEcoLife ? @"开" : @"关", manager.enableAutoRevive ? @"开" : @"关", manager.enableBackgroundLoop ? @"开" : @"关", (long)manager.collectInterval, manager.enableScheduledCollect ? @"开" : @"关", manager.enableWaterOnLaunch ? @"开" : @"关", manager.enableAutoWater ? @"开" : @"关", (long)manager.waterGrams, (unsigned long)manager.waterFriendIds.count, stepDesc, (long)manager.todayCollectedEnergy, (long)manager.totalCollectedEnergy, (unsigned long)records.count];
+    AFStepSimulator *stepSim = AFStepSimulator.shared;
+    NSString *stepStartTime = stepSim.startTime ?: @"00:00";
+    NSString *stepDesc = nil;
+    if (stepSim.effectivelyEnabled) {
+        stepDesc = [stepStartTime isEqualToString:@"00:00"]
+            ? @"开"
+            : [NSString stringWithFormat:@"开（%@ 起生效）", stepStartTime];
+    } else if (stepSim.switchEffectivelyEnabled && !stepSim.startTimeReached) {
+        stepDesc = [NSString stringWithFormat:@"开（等待 %@ 生效）", stepStartTime];
+    } else if (stepSim.enabled) {
+        stepDesc = @"开（总开关关闭已暂停）";
+    } else {
+        stepDesc = @"关";
+    }
+    NSString *header = [NSString stringWithFormat:@"AntForestPort-Ocean 收取日志（v3.3.6）\n导出时间：%@\n当前账号：%@，自动化总开关=%@，大任务间隔=%ld 秒，子任务间隔=%ld 秒，H5探针抓包=%@\n配置：自动收取=%@，收取自己=%@，收取好友浇水球=%@，收取节奏=%@，自动能量雨=%@，赚能量（打地鼠玩法）=%@，神奇海洋清理=%@，神奇海洋任务=%@，领奖励与森林寻宝=%@，AI摸鱼=%@，神奇物种任务=%@，芭芭农场做任务集肥料=%@，金豆夺宝=%@，蚂蚁庄园=%@，庄园雇佣小鸡=%@，新版保护地（大富翁）=%@，光盘与绿色打卡=%@，自动复活好友过期能量=%@，后台循环=%@，循环间隔=%ld 秒，定时收取=%@，打开蚂蚁森林自动浇水=%@，定时自动浇水=%@（%ld g，%lu 位好友），步数模拟=%@\n统计：今日=%ld g，累计=%ld g，日志条目=%lu\n\n",
+                      getCurrentDateTimeString(), [manager maskedActiveUserDisplay], manager.enableGlobalAutomation ? @"开" : @"关", (long)manager.taskIntervalSeconds, (long)manager.subTaskIntervalSeconds, [manager isProbeActive] ? @"开" : @"关", manager.enableAutoCollect ? @"开" : @"关", manager.enableSelfCollect ? @"开" : @"关", manager.enableCollectWateringBubbles ? @"开" : @"关", (manager.collectSpeedMode == 2 ? @"极速" : (manager.collectSpeedMode == 1 ? @"均衡" : @"安全")), manager.enableAutoRain ? @"开" : @"关", manager.enableAutoEarn ? @"开" : @"关", manager.enableCleanOcean ? @"开" : @"关", manager.enableAutoOceanTasks ? @"开" : @"关", rewardDesc, manager.enableAutoAIFish ? @"开" : @"关", manager.enableAutoDodoTasks ? @"开" : @"关", manager.enableAutoFarmTasks ? @"开" : @"关", manager.enableAutoGoldenBean ? @"开" : @"关", manager.enableAutoManor ? @"开" : @"关", manager.enableManorHire ? @"开" : @"关", manager.enableAutoPatrolNew ? @"开" : @"关", manager.enableAutoEcoLife ? @"开" : @"关", manager.enableAutoRevive ? @"开" : @"关", manager.enableBackgroundLoop ? @"开" : @"关", (long)manager.collectInterval, manager.enableScheduledCollect ? @"开" : @"关", manager.enableWaterOnLaunch ? @"开" : @"关", manager.enableAutoWater ? @"开" : @"关", (long)manager.waterGrams, (unsigned long)manager.waterFriendIds.count, stepDesc, (long)manager.todayCollectedEnergy, (long)manager.totalCollectedEnergy, (unsigned long)records.count];
     NSMutableString *fullOutput = [NSMutableString stringWithString:header];
     if (records.count) {
         [fullOutput appendString:[records componentsJoinedByString:@"\n\n"]];
@@ -4326,10 +4609,11 @@ static void initializeManager(void) {
         }
         [manager loadProfileForUserId:initialUid];
         probeAndRestoreForestBridge();
-        [manager recordStage:[NSString stringWithFormat:@"诊断 · 初始化：账号=%@，总开关=%d，任务间隔=%lds，探针=%d，自动=%d，循环=%d",
+        [manager recordStage:[NSString stringWithFormat:@"诊断 · 初始化：账号=%@，总开关=%d，大任务间隔=%lds，子任务间隔=%lds，探针=%d，自动=%d，循环=%d",
                               [manager maskedActiveUserDisplay],
                               manager.enableGlobalAutomation,
                               (long)manager.taskIntervalSeconds,
+                              (long)manager.subTaskIntervalSeconds,
                               [manager isProbeActive],
                               manager.enableAutoCollect,
                               manager.enableBackgroundLoop]];

@@ -2978,7 +2978,7 @@ static void portLayoutTableHeaderTip(UITableView *tableView) {
     badgeIcon.translatesAutoresizingMaskIntoConstraints = NO;
 
     UILabel *verTitle = [[UILabel alloc] init];
-    verTitle.text = @"AntForestPort v3.3.6";
+    verTitle.text = @"AntForestPort v3.3.8";
     verTitle.font = [UIFont systemFontOfSize:18 weight:UIFontWeightBold];
     verTitle.textColor = [UIColor colorWithRed:0.07 green:0.31 blue:0.18 alpha:1.0];
     verTitle.translatesAutoresizingMaskIntoConstraints = NO;
@@ -3008,6 +3008,24 @@ static void portLayoutTableHeaderTip(UITableView *tableView) {
     [stack addArrangedSubview:headerCard];
 
     NSArray<NSDictionary *> *sections = @[
+        @{
+            @"title": @"蚂蚁庄园小鸡入睡全停与外出状态精准区分",
+            @"icon": @"moon.zzz.fill",
+            @"items": @[
+                @"【小鸡入睡自动停止庄园任务】新增小鸡入睡状态检测（兼容 animalFeedStatus=SLEEPY/SLEEP 及入睡时间窗、投喂回包报错兜底），一旦检测到小鸡已入睡，立即停止蚂蚁庄园全部自动任务并清退待执行队列，仅保留低频只读醒来检测，醒来后自动恢复。",
+                @"【精准区分在家与外出状态】修复因 ownAnimal.currentFarmId 残留历史旧好友庄园 ID 导致小鸡在家却被误判外出的问题；对齐 ownAnimal.sleepInfo 真实入睡字段；小鸡外出（被雇佣/偷吃/除草等）时严禁直接投喂且不再自动召回（由用户自行召回），其余庄园日常任务照常继续。",
+                @"【投喂回包防误判】为 feedAnimal 增加专属回调标识并严格校验成败字段，防止服务端因入睡或不在家拒绝投喂时误判为投喂成功。"
+            ]
+        },
+        @{
+            @"title": @"能量雨 60 分钟自动复查与跨页启动修复",
+            @"icon": @"cloud.rain.fill",
+            @"items": @[
+                @"【好友赠送能量雨机会自动复查】移除能量雨当日硬封板限制，保留每日最多一次主动赠送好友白名单检查，新增 60 分钟冷却静默复查机制；首轮结束后如好友在当天后续赠送新机会，巡检到点将自动检测、开局并满分结算，无新机会时静默不刷屏。",
+                @"【修复先开庄园导致森林日常提前封板】当日 7:30 后若先打开蚂蚁庄园/海洋/农场（尚未绑定森林首页 Bridge），不再提前进入森林首轮全量调度或写入当日封板标记，确保后续进入蚂蚁森林时完整执行能量雨、打地鼠、光盘行动与领奖励等全部首轮任务。",
+                @"【修复先开庄园导致启动自动浇水提前锁死】启动自动浇水仅在森林首页 Bridge 就绪后才执行并置位防重标记，避免先进入庄园时提前消耗启动机会导致后续打开蚂蚁森林不浇水。"
+            ]
+        },
         @{
             @"title": @"步数模拟定时生效与子任务间隔控制",
             @"icon": @"figure.walk.circle.fill",
@@ -3290,7 +3308,7 @@ static void portLayoutTableHeaderTip(UITableView *tableView) {
     UIButton *goldenBean = [self settingsButtonWithTitle:@"金豆夺宝（攒豆联动抽抽乐）" detail:@"零消耗自动签到、求签、收浮豆、做金豆任务、金猫矿工挖矿与砸蛋，联动领农场抽抽乐机会（不消耗肥料换豆）" icon:@"sparkles" action:nil];
     UISwitch *goldenBeanSwitch = [[UISwitch alloc] init]; goldenBeanSwitch.on = AntForestManager.sharedInstance.enableAutoGoldenBean; goldenBeanSwitch.translatesAutoresizingMaskIntoConstraints = NO; [goldenBeanSwitch addTarget:self action:@selector(toggleAutoGoldenBean:) forControlEvents:UIControlEventValueChanged]; [goldenBean addSubview:goldenBeanSwitch]; self.goldenBeanSwitch = goldenBeanSwitch;
     
-    UIButton *manorTasks = [self settingsButtonWithTitle:@"蚂蚁庄园" detail:@"随后台循环持续监控喂食、召回、驱赶、补雇与收蛋/收肥，活跃期自动签到/答题/厨房/抽抽乐任务/领饲料" icon:@"oval.portrait.fill" action:nil];
+    UIButton *manorTasks = [self settingsButtonWithTitle:@"蚂蚁庄园" detail:@"随后台循环监控喂食、驱赶、补雇与收蛋/收肥，活跃期自动签到/答题/厨房/抽抽乐/领饲料（小鸡入睡全停、外出不自动召回）" icon:@"oval.portrait.fill" action:nil];
     UISwitch *manorTasksSwitch = [[UISwitch alloc] init]; manorTasksSwitch.on = AntForestManager.sharedInstance.enableAutoManor; manorTasksSwitch.translatesAutoresizingMaskIntoConstraints = NO; [manorTasksSwitch addTarget:self action:@selector(toggleAutoManor:) forControlEvents:UIControlEventValueChanged]; [manorTasks addSubview:manorTasksSwitch]; self.manorTasksSwitch = manorTasksSwitch;
     
     BOOL manorHireEnabled = AntForestManager.sharedInstance.enableManorHire;
@@ -3835,9 +3853,9 @@ static void portLayoutTableHeaderTip(UITableView *tableView) {
     [self.view addSubview:grabber];
     UIButton *versionButton = [UIButton buttonWithType:UIButtonTypeSystem];
 #if ENABLE_RAIN_CANVAS_PROBE
-    [versionButton setTitle:@"当前版本：v3.3.6 能量雨画布探针版 · 更新日志 ›" forState:UIControlStateNormal];
+    [versionButton setTitle:@"当前版本：v3.3.8 能量雨画布探针版 · 更新日志 ›" forState:UIControlStateNormal];
 #else
-    [versionButton setTitle:@"当前版本：v3.3.6 正式版 · 更新日志 ›" forState:UIControlStateNormal];
+    [versionButton setTitle:@"当前版本：v3.3.8 正式版 · 更新日志 ›" forState:UIControlStateNormal];
 #endif
     versionButton.titleLabel.font = [UIFont systemFontOfSize:11 weight:UIFontWeightRegular];
     [versionButton setTitleColor:[UIColor systemGray2Color] forState:UIControlStateNormal];
@@ -4300,7 +4318,7 @@ static void portLayoutTableHeaderTip(UITableView *tableView) {
     } else {
         stepDesc = @"关";
     }
-    NSString *header = [NSString stringWithFormat:@"AntForestPort-Ocean 收取日志（v3.3.6）\n导出时间：%@\n当前账号：%@，自动化总开关=%@，大任务间隔=%ld 秒，子任务间隔=%ld 秒，H5探针抓包=%@\n配置：自动收取=%@，收取自己=%@，收取好友浇水球=%@，收取节奏=%@，自动能量雨=%@，赚能量（打地鼠玩法）=%@，神奇海洋清理=%@，神奇海洋任务=%@，领奖励与森林寻宝=%@，AI摸鱼=%@，神奇物种任务=%@，芭芭农场做任务集肥料=%@，金豆夺宝=%@，蚂蚁庄园=%@，庄园雇佣小鸡=%@，新版保护地（大富翁）=%@，光盘与绿色打卡=%@，自动复活好友过期能量=%@，后台循环=%@，循环间隔=%ld 秒，定时收取=%@，打开蚂蚁森林自动浇水=%@，定时自动浇水=%@（%ld g，%lu 位好友），步数模拟=%@\n统计：今日=%ld g，累计=%ld g，日志条目=%lu\n\n",
+    NSString *header = [NSString stringWithFormat:@"AntForestPort-Ocean 收取日志（v3.3.8）\n导出时间：%@\n当前账号：%@，自动化总开关=%@，大任务间隔=%ld 秒，子任务间隔=%ld 秒，H5探针抓包=%@\n配置：自动收取=%@，收取自己=%@，收取好友浇水球=%@，收取节奏=%@，自动能量雨=%@，赚能量（打地鼠玩法）=%@，神奇海洋清理=%@，神奇海洋任务=%@，领奖励与森林寻宝=%@，AI摸鱼=%@，神奇物种任务=%@，芭芭农场做任务集肥料=%@，金豆夺宝=%@，蚂蚁庄园=%@，庄园雇佣小鸡=%@，新版保护地（大富翁）=%@，光盘与绿色打卡=%@，自动复活好友过期能量=%@，后台循环=%@，循环间隔=%ld 秒，定时收取=%@，打开蚂蚁森林自动浇水=%@，定时自动浇水=%@（%ld g，%lu 位好友），步数模拟=%@\n统计：今日=%ld g，累计=%ld g，日志条目=%lu\n\n",
                       getCurrentDateTimeString(), [manager maskedActiveUserDisplay], manager.enableGlobalAutomation ? @"开" : @"关", (long)manager.taskIntervalSeconds, (long)manager.subTaskIntervalSeconds, [manager isProbeActive] ? @"开" : @"关", manager.enableAutoCollect ? @"开" : @"关", manager.enableSelfCollect ? @"开" : @"关", manager.enableCollectWateringBubbles ? @"开" : @"关", (manager.collectSpeedMode == 2 ? @"极速" : (manager.collectSpeedMode == 1 ? @"均衡" : @"安全")), manager.enableAutoRain ? @"开" : @"关", manager.enableAutoEarn ? @"开" : @"关", manager.enableCleanOcean ? @"开" : @"关", manager.enableAutoOceanTasks ? @"开" : @"关", rewardDesc, manager.enableAutoAIFish ? @"开" : @"关", manager.enableAutoDodoTasks ? @"开" : @"关", manager.enableAutoFarmTasks ? @"开" : @"关", manager.enableAutoGoldenBean ? @"开" : @"关", manager.enableAutoManor ? @"开" : @"关", manager.enableManorHire ? @"开" : @"关", manager.enableAutoPatrolNew ? @"开" : @"关", manager.enableAutoEcoLife ? @"开" : @"关", manager.enableAutoRevive ? @"开" : @"关", manager.enableBackgroundLoop ? @"开" : @"关", (long)manager.collectInterval, manager.enableScheduledCollect ? @"开" : @"关", manager.enableWaterOnLaunch ? @"开" : @"关", manager.enableAutoWater ? @"开" : @"关", (long)manager.waterGrams, (unsigned long)manager.waterFriendIds.count, stepDesc, (long)manager.todayCollectedEnergy, (long)manager.totalCollectedEnergy, (unsigned long)records.count];
     NSMutableString *fullOutput = [NSMutableString stringWithString:header];
     if (records.count) {

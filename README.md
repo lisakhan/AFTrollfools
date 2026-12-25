@@ -42,9 +42,28 @@
 - 收取日志：最新记录显示在顶部；保留开关状态、本轮扫描开始/结束、浇水赠能、好友浇水和成功收取结果，并区分自己与好友能量。
 - 能量统计：今日显示 g；累计满 1,000 g 后按两位小数换算为 kg；收取成功回包会去重计入统计。
 
-> v3.3.6 正式版：iOS 15 及以上请使用 [`AntForestPort-v3.3.6.dylib`](build/AntForestPort-v3.3.6.dylib)；iOS 14 可通过 `make ios14` 构建独立兼容包 [`AntForestPort-v3.3.6-iOS14.dylib`](build/AntForestPort-v3.3.6-iOS14.dylib)。新增步数模拟每日开始时间控制（未到时间前无论开关与否均不生效）、首次刷步后当日固定锁定，以及大任务内部子任务执行间隔设置（3～20 秒 + 随机抖动），完整包含多账号切号全量同步、全局「自动化总开关」（含步数模拟）、运行时「H5 探针抓包」（互斥）、单轨串行调度与「收取好友浇水能量」独立开关，内置 v3.3.6 更新日志页，默认构建为 `arm64` 单架构 dylib（兼容全系 64 位设备 App Store 版支付宝）。
+> v3.3.8 正式版：iOS 15 及以上请使用 [`AntForestPort-v3.3.8.dylib`](build/AntForestPort-v3.3.8.dylib)；iOS 14 可通过 `make ios14` 构建独立兼容包 [`AntForestPort-v3.3.8-iOS14.dylib`](build/AntForestPort-v3.3.8-iOS14.dylib)。新增蚂蚁庄园小鸡入睡全停与在家/外出状态精准识别（入睡后立即停止全部庄园自动任务，外出时禁止投喂且不再自动召回、由用户自行召回，其余庄园任务照常继续）；完整包含能量雨 60 分钟冷却静默复查、步数模拟开始时间控制与当日锁定、大/子任务双间隔调节、多账号切号全量同步、全局「自动化总开关」（含步数模拟）、运行时「H5 探针抓包」（互斥）、单轨串行调度与「收取好友浇水能量」独立开关，内置 v3.3.8 更新日志页，默认构建为 `arm64` 单架构 dylib（兼容全系 64 位设备 App Store 版支付宝）。
 >
 > 📖 **完整使用手册**：请参阅 [插件使用手册（docs/USER_MANUAL.md）](docs/USER_MANUAL.md)，详细了解设置方法、全部功能模块、时间窗口、任务激发方式、完成后复跑/封板机制与风控规避建议。
+
+## v3.3.8 正式版更新说明
+
+- **😴 蚂蚁庄园小鸡入睡自动停止全部任务**：
+  - 新增小鸡状态精准区分（`HomeEating` / `HomeHungry` / `Sleeping` / `AwayHired` / `AwayStealing` / `AwayOther`），支持解析 `animalFeedStatus=SLEEPY/SLEEP`、入睡时间窗及 `feedAnimal` 失败回包兜底识别；
+  - 一旦检测到小鸡已入睡，立即停止蚂蚁庄园所有自动任务（不投喂、不召回/雇佣、不执行签到/答题/厨房/饲料任务/装扮抽抽乐）并清退串行队列中待执行的庄园子任务；后台仅保留低频只读醒来检测，醒来后自动恢复。
+- **🐣 精准区分小鸡在家与外出状态（不误判、外出不自动召回、其他任务继续）**：
+  - 修复因 `ownAnimal.currentFarmId` 残留历史好友庄园 ID 导致小鸡在家被误判外出的问题，并对齐 `ownAnimal.sleepInfo`（`countDown`/`sleepBeginTime`/`sleepEndTime`）真实入睡字段；
+  - 精确识别被好友雇佣打工、外出偷吃、芭芭农场除草等外出场景：小鸡不在家时严禁直接投喂且不再自动召回（交由用户自行召回），其余庄园日常任务照常继续；
+  - 为 `feedAnimal` 增加专属 `callbackId` 前缀 `rpc_manor_feed_` 并严格校验回包成败，避免被拒时误判投喂成功。
+
+## v3.3.7 正式版更新说明
+
+- **🌧 能量雨 60 分钟自动静默复查**：
+  - 解除当日硬封板限制，改为保留每日最多 1 次主动赠送白名单好友检查 + 后续每隔 **60 分钟**在活跃期巡检中静默复查一次 `queryEnergyRainHome`；
+  - 若首轮结束后好友在当天后续赠送新能量雨机会，到点复查将自动检测、后台开局并满分结算；无新机会时静默不刷屏，未到冷却不占用串行队列。
+- **🐛 修复 7:30 后先开庄园导致森林首轮与启动浇水跳过**：
+  - 修复未绑定森林首页 `jsBridge`（如当日 7:30 后先打开蚂蚁庄园）时提前进入森林首轮全量调度并写入 `serialRoutineCompletedDay` 封板，导致后续进入蚂蚁森林不再执行能量雨、打地鼠、光盘行动等首轮任务的问题；
+  - 修复启动自动浇水在无 `jsBridge` 时提前置位 `waterLaunchAttempted` 并失败退出，导致后续真正打开蚂蚁森林不再执行自动浇水（赠送好友能量球）的问题。
 
 ## v3.3.6 正式版更新说明
 
@@ -143,13 +162,13 @@
 
 ## iOS 14 独立版本
 
-- iOS 14 请使用独立包 `AntForestPort-v3.3.6-iOS14.dylib`；该兼容包包含 v3.3.6 正式全部功能，不替代 iOS 15+ 的标准包。
+- iOS 14 请使用独立包 `AntForestPort-v3.3.8-iOS14.dylib`；该兼容包包含 v3.3.8 正式全部功能，不替代 iOS 15+ 的标准包。
 - 该包移除了 iOS 15 才提供的 `UISheetPresentationControllerDetent` 与 `customDetent` 引用，面板使用 iOS 14 可用的标准 PageSheet。
 - 已在 iPhone 12 Pro Max、iOS 14.2.1、支付宝 12.12.10、TrollFools 环境完成注入与功能验证。
 
 ## 使用说明
 
-1. 使用巨魔注入器 TrollFools 注入 [`AntForestPort-v3.3.6.dylib`](build/AntForestPort-v3.3.6.dylib) 到支付宝。
+1. 使用巨魔注入器 TrollFools 注入 [`AntForestPort-v3.3.8.dylib`](build/AntForestPort-v3.3.8.dylib) 到支付宝。
 2. 注入前移除旧的 `AntForestProbe.dylib` 或旧版插件，避免两个 dylib 同时 Hook 同一方法。
 3. 完全杀掉并重开支付宝，进入蚂蚁森林。
 4. 点击右侧叶子按钮；需要调整位置时，直接拖动叶子图标。静置约 2 秒后叶子会自动贴边缩小；左侧向右滑、右侧向左滑可再次展开。
@@ -179,7 +198,7 @@ TrollStore 与 TrollFools 解决的是安装、签名绕过和向目标 App 注�
 
 后台使用步骤：
 
-1. 使用 TrollFools 同时向支付宝注入 `AntForestPort-v3.3.6.dylib` 和 `ImmortalizerJailed.dylib`。
+1. 使用 TrollFools 同时向支付宝注入 `AntForestPort-v3.3.8.dylib` 和 `ImmortalizerJailed.dylib`。
 2. 完全杀掉并重新打开支付宝，进入蚂蚁森林首页。
 3. 点击叶子按钮，在收取记录面板中开启“自动收取”。
 4. 点击 ImmortalizerJailed 的浮动按钮启用保活。
@@ -201,7 +220,7 @@ TrollStore 与 TrollFools 解决的是安装、签名绕过和向目标 App 注�
 | 项目 | 当前状态 |
 | --- | --- |
 | CPU 架构 | A11 及以下使用 `arm64`；A12 及以上使用 `arm64e` |
-| iOS | 标准 v3.3.6 包支持 iOS 15 及以上；iOS 14 继续使用独立 `AntForestPort-v3.3.6-iOS14.dylib` |
+| iOS | 标准 v3.3.8 包支持 iOS 15 及以上；iOS 14 继续使用独立 `AntForestPort-v3.3.8-iOS14.dylib` |
 | 屏幕尺寸 | 使用 Auto Layout；标准版、Plus、Pro、Pro Max 均应自适应 |
 | 非越狱 | 需要巨魔商店 TrollStore 与巨魔注入器 TrollFools 都支持目标系统 |
 | 越狱 | 可手动注入 dylib；暂未提供 rootful/rootless `.deb` 包 |
@@ -239,13 +258,13 @@ TrollStore 与 TrollFools 解决的是安装、签名绕过和向目标 App 注�
 DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer make
 ```
 
-本地默认构建 v3.3.6 正式产物（`arm64`）位于 `build/AntForestPort-v3.3.6.dylib`；如需构建 iOS 14 兼容包，可显式执行 `make ios14`（产物位于 `build/AntForestPort-v3.3.6-iOS14.dylib`）。
+本地默认构建 v3.3.8 正式产物（`arm64`）位于 `build/AntForestPort-v3.3.8.dylib`；如需构建 iOS 14 兼容包，可显式执行 `make ios14`（产物位于 `build/AntForestPort-v3.3.8-iOS14.dylib`）。
 
-GitHub Release 的通用 dylib 按 `AntForestPort-v3.3.6.dylib` 命名。
+GitHub Release 的通用 dylib 按 `AntForestPort-v3.3.8.dylib` 命名。
 
 ## 开发分支约定
 
-- `main`：正式主干分支与发布线（当前为 v3.3.6 正式版）。
+- `main`：正式主干分支与发布线（当前为 v3.3.8 正式版）。
 - `release/v2.8.3-1`：上一正式维护线。
 - `release/v2.8.3-1-ios14`：iOS 14 独立兼容构建，单独发布，不影响 iOS 15+ 正式包。
 - `feature/earn-energy-probe`：保留“赚能量”玩法的实验与诊断记录；已验证的自动点击逻辑已合入正式开发线。

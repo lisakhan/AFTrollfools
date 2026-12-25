@@ -15,6 +15,16 @@
 
 NS_ASSUME_NONNULL_BEGIN
 
+typedef NS_ENUM(NSInteger, AFManorChickenStatus) {
+    AFManorChickenStatusUnknown = 0,
+    AFManorChickenStatusHomeEating = 1,    // 在家进食中
+    AFManorChickenStatusHomeHungry = 2,    // 在家空闲待投喂
+    AFManorChickenStatusSleeping = 3,      // 已入睡（停止蚂蚁庄园全部自动任务）
+    AFManorChickenStatusAwayHired = 4,     // 不在家：被好友雇佣打工（不投喂不自动召回，其他任务继续）
+    AFManorChickenStatusAwayStealing = 5,  // 不在家：外出偷吃中（不投喂不自动召回，其他任务继续）
+    AFManorChickenStatusAwayOther = 6      // 不在家：芭芭农场除草/回程/其他外出（不投喂不自动召回，其他任务继续）
+};
+
 @interface AntForestManager : NSObject <WKNavigationDelegate>
 
 +(AntForestManager *)sharedInstance;
@@ -105,6 +115,7 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, copy) NSString *lastManorFarmId; // 庄园 ID
 @property (nonatomic, copy) NSString *lastManorAnimalId; // 小鸡 ID
 @property (nonatomic) BOOL isManorChickenEating; // 小鸡当前是否正在进食中
+@property (nonatomic, assign) AFManorChickenStatus manorChickenStatus; // 蚂蚁庄园自家小鸡当前状态
 @property (nonatomic) NSInteger lastManorFoodStock; // 背包饲料存量
 @property (nonatomic) NSInteger lastManorFoodStockLimit; // 背包饲料存量上限
 @property (nonatomic, copy) NSString *lastManorManureCollectDate; // 最近一次收取小鸡肥料的日期
